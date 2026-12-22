@@ -60,21 +60,31 @@ class SearchResult:
     extra: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        out = {
-            "id": self.id,
-            "score": round(self.score, 4),
-            "project": self.project,
-            "location": (
-                f"{self.source_path}:{self.start_line}-{self.end_line}"
-                if self.start_line
-                else self.source_path
-            ),
-            "content": self.content,
-        }
+        """What the model gets to see: only what it can act on, trust labels
+        before the body they qualify. Index bookkeeping stays out, and so does
+        whatever the call or the location already says (project, language)."""
+        extra = dict(self.extra)
+        for key in ("chunk_index", "chunk_total", "git_commit", "content_hash",
+                    "last_modified", "expanded", "language"):
+            extra.pop(key, None)
+        if "memory_type" in extra:
+            out = {"id": self.id, "project": self.project}
+            if extra.get("status") == "active":
+                del extra["status"]
+            for key in ("created_at", "updated_at"):  # the day is enough
+                if key in extra:
+                    extra[key] = str(extra[key])[:10]
+            if extra.get("updated_at") == extra.get("created_at"):
+                extra.pop("updated_at", None)
+        else:
+            extra.pop("title", None)  # the file's stem
+            out = {"location": (f"{self.source_path}:{self.start_line}-{self.end_line}"
+                                if self.start_line else self.source_path)}
         if self.symbol:
             out["symbol"] = self.symbol
-        out.update(self.extra)
-        return out
+        if "rerank" not in extra:  # the fusion score only matters without a better one
+            out["score"] = round(self.score, 4)
+        return {**out, **extra, "content": self.content}
 
 
 class Searcher:

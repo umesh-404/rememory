@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -50,6 +51,10 @@ async def main() -> int:
         command=sys.executable,
         args=["-m", "memory_mcp.server"],
         cwd=str(Path(__file__).resolve().parent.parent),
+        # The SDK hands a server only a short allowlist of variables, which
+        # drops REMEMORY_NO_HEAL and REMEMORY_QDRANT_PORT: a second checkout
+        # (an agent's worktree) could not aim this run at a throwaway database.
+        env=dict(os.environ),
     )
 
     async with stdio_client(params) as (read, write):
