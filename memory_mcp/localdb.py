@@ -36,7 +36,24 @@ CREATE TABLE IF NOT EXISTS reservations (
     reserved_at REAL NOT NULL,
     PRIMARY KEY (project, sequence, number)
 );
+CREATE TABLE IF NOT EXISTS claim_owners (
+    project    TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    agent      TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id   TEXT NOT NULL DEFAULT '',
+    tree       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (project, path, agent, session_id, agent_id)
+);
+CREATE TABLE IF NOT EXISTS session_seen (
+    session_id TEXT NOT NULL,
+    item       TEXT NOT NULL,
+    seen_at    REAL NOT NULL,
+    PRIMARY KEY (session_id, item)
+);
 """
+
+SEEN_DAYS = 14
 
 
 @contextmanager
@@ -101,6 +118,7 @@ def claim(project: str, agent: str, paths: list[str], *, note: str = "",
                 (project, path, agent, note, now, expires),
             )
             granted.append(path)
+        _drop_orphans(conn)
     return {"granted": granted, "conflicts": conflicts,
             "expires_in_minutes": max(1, ttl_minutes)}
 
@@ -116,10 +134,12 @@ def release(project: str, agent: str, paths: list[str] | None = None,
                     "DELETE FROM claims WHERE project=? AND agent=? AND path=?",
                     (project, agent, norm_path(p)),
                 ).rowcount
-            return n
-        return conn.execute(
-            "DELETE FROM claims WHERE project=? AND agent=?", (project, agent)
-        ).rowcount
+        else:
+            n = conn.execute(
+                "DELETE FROM claims WHERE project=? AND agent=?", (project, agent)
+            ).rowcount
+        _drop_orphans(conn)
+    return n
 
 
 def list_claims(project: str, paths: list[str] | None = None,
@@ -144,6 +164,82 @@ def list_claims(project: str, paths: list[str] | None = None,
 
 def _overlaps(a: str, b: str) -> bool:
     return a == b or b.startswith(a + "/") or a.startswith(b + "/")
+
+
+# ---------------------------------------------------------- who holds a claim
+# A claim names its agent as the model chose to ("emails-agent"); a hook only
+# knows the client's session and subagent ids. claim_owners joins the two, by
+# (project, path, agent), so a claim taken over by another name leaves its old
+# owner row matching nothing. Claims from clients without hooks have no row.
+def _drop_orphans(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM claim_owners WHERE NOT EXISTS (SELECT 1 FROM claims c WHERE "
+                 "c.project = claim_owners.project AND c.path = claim_owners.path "
+                 "AND c.agent = claim_owners.agent)")
+
+
+def own_claims(project: str, agent: str, paths: list[str], session_id: str,
+               agent_id: str = "", tree: str = "", db: Path | None = None) -> None:
+    """Record that this session/subagent holds `agent`'s claims on `paths`
+    (those it was refused are held under another name, and stay out). `tree`
+    is the checkout it works in."""
+    with connect(db) as conn, write_txn(conn):
+        for path in paths:
+            conn.execute(
+                "INSERT OR REPLACE INTO claim_owners "
+                "SELECT project, path, agent, ?, ?, ? FROM claims "
+                "WHERE project = ? AND path = ? AND agent = ?",
+                (session_id, agent_id, tree, project, norm_path(path), agent))
+
+
+def claim_owners(project: str, db: Path | None = None) -> dict[tuple[str, str], list[tuple]]:
+    """{(path, agent): [(session_id, agent_id, tree), ...]}"""
+    owners: dict[tuple[str, str], list[tuple]] = {}
+    with connect(db) as conn:
+        for path, agent, *who in conn.execute(
+                "SELECT path, agent, session_id, agent_id, tree FROM claim_owners "
+                "WHERE project = ?", (project,)):
+            owners.setdefault((path, agent), []).append(tuple(who))
+    return owners
+
+
+def release_owned(session_id: str, agent_id: str | None = None, db: Path | None = None) -> int:
+    """Release what a finished subagent (or, without agent_id, a finished
+    session and all its subagents) still holds, unless someone else working
+    under the same name holds it too."""
+    who, args = "session_id = ?", [session_id]
+    if agent_id is not None:
+        who, args = who + " AND agent_id = ?", [session_id, agent_id]
+    with connect(db) as conn, write_txn(conn):
+        held = conn.execute(
+            f"SELECT DISTINCT project, path, agent FROM claim_owners WHERE {who}", args).fetchall()
+        conn.execute(f"DELETE FROM claim_owners WHERE {who}", args)
+        return sum(conn.execute(
+            "DELETE FROM claims WHERE project = ?1 AND path = ?2 AND agent = ?3 AND NOT EXISTS "
+            "(SELECT 1 FROM claim_owners WHERE project = ?1 AND path = ?2 AND agent = ?3)",
+            row).rowcount for row in held)
+
+
+# ------------------------------------------------- what a session was told
+def first_time(session_id: str, items: list[str], db: Path | None = None) -> list[str]:
+    """The items this session has not been given yet, now marked as given."""
+    now = time.time()
+    with connect(db) as conn, write_txn(conn):
+        conn.execute("DELETE FROM session_seen WHERE seen_at < ?", (now - SEEN_DAYS * 86400,))
+        return [i for i in items if conn.execute(
+            "INSERT OR IGNORE INTO session_seen VALUES (?, ?, ?)",
+            (session_id, i, now)).rowcount]
+
+
+def seen(session_id: str, db: Path | None = None) -> list[str]:
+    with connect(db) as conn:
+        return [r[0] for r in conn.execute(
+            "SELECT item FROM session_seen WHERE session_id = ? ORDER BY seen_at", (session_id,))]
+
+
+def forget_seen(session_id: str, db: Path | None = None) -> None:
+    """After a compaction the injected text is gone from the context."""
+    with connect(db) as conn:
+        conn.execute("DELETE FROM session_seen WHERE session_id = ?", (session_id,))
 
 
 # ------------------------------------------------------------- reservations

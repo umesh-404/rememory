@@ -14,8 +14,11 @@ Two kinds, both installed idempotently and both safe to re-run:
   the compact briefing is injected when a session starts -- and, where the
   client supports it, after context compaction, exactly when an agent loses
   its working picture of the project -- and every file the agent writes
-  triggers the coalescing background sync. Clients without hooks (Zed,
-  JetBrains Junie, ...) rely on the MCP server's instructions.
+  triggers the coalescing background sync. Claude Code also gets recall on
+  each prompt, known fixes on failed commands, guidance for compaction,
+  subagent briefings and enforced file claims, unless the rememory plugin
+  already provides them. Clients without hooks (Zed, JetBrains Junie, ...)
+  rely on the MCP server's instructions.
 
 Hooks are written between marker lines. Anything else in an existing hook
 file or settings.json is preserved untouched; re-installing only replaces
@@ -256,9 +259,18 @@ def _merge_events(path: Path, events: dict[str, list], *, wrapper: str | None = 
     if data is None:
         return f"skipped -- cannot parse {path}; not touching it"
     before = json.loads(json.dumps(data))
-    target = data.setdefault(wrapper, {}) if wrapper else data
+    target = data.get(wrapper, {}) if wrapper else data
     if not isinstance(target, dict):
         return f"skipped -- unexpected '{wrapper}' format in {path}"
+    if wrapper and events:
+        data[wrapper] = target
+    # Events we no longer use: take our old entries out, leave the rest.
+    for event in [e for e in target if e not in events and isinstance(target[e], list)]:
+        kept = _strip_ours(target[event])
+        if kept != target[event]:
+            target[event] = kept
+            if not kept:
+                del target[event]
     for event, ours in events.items():
         current = target.get(event) or []
         if not isinstance(current, list):
@@ -270,16 +282,38 @@ def _merge_events(path: Path, events: dict[str, list], *, wrapper: str | None = 
     return f"{'installed' if changed else 'already current'} ({path})"
 
 
+CLAUDE_PLUGIN = "rememory@rememory"
+
+
 def _claude() -> str | None:
     base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or _home() / ".claude")
     if not base.is_dir():
         return None
-    return _merge_events(base / "settings.json", {
-        "SessionStart": [{"matcher": "startup|resume|clear|compact", "hooks": [
-            {"type": "command", "command": _cmd("session-start", "claude"), "timeout": 30}]}],
-        "PostToolUse": [{"matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [
-            {"type": "command", "command": _cmd("post-edit", "claude"), "timeout": 10,
-             "async": True}]}],
+    settings = base / "settings.json"
+    if ((_load_json(settings) or {}).get("enabledPlugins") or {}).get(CLAUDE_PLUGIN):
+        # The plugin registers the same hooks; both would fire.
+        _merge_events(settings, {})
+        return f"provided by the {CLAUDE_PLUGIN} plugin; none added to {settings}"
+
+    def run(mode: str, timeout: int, matcher: str | None = None, **more) -> list:
+        entry = {"matcher": matcher} if matcher else {}
+        return [{**entry, "hooks": [{"type": "command", "command": _cmd(mode, "claude"),
+                                     "timeout": timeout, **more}]}]
+
+    edits = "Write|Edit|MultiEdit|NotebookEdit"
+    return _merge_events(settings, {
+        "SessionStart": run("session-start", 30, "startup|resume|clear|compact"),
+        "UserPromptSubmit": run("prompt", 5),
+        "PreToolUse": run("pre-edit", 5, edits),
+        "PostToolUse": run("post-edit", 10, edits, **{"async": True})
+        # The second form is the tool's name when a plugin provides the server.
+        + run("claimed", 5, "^mcp__(plugin_rememory_)?rememory__claim_files$"),
+        "PostToolUseFailure": run("tool-failure", 5, "Bash|PowerShell"),
+        "PreCompact": run("pre-compact", 10),
+        "SubagentStart": run("subagent-start", 10),
+        "SubagentStop": run("release", 5),
+        # Without a timeout of its own a SessionEnd hook gets 1.5 s.
+        "SessionEnd": run("release", 5),
     })
 
 
