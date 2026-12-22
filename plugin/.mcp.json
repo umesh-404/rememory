@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "rememory": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/rememory",
+      "args": ["server"],
+      "env": { "REMEMORY_HOME": "${user_config.rememory_home}" }
+    }
+  }
+}

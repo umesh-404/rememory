@@ -626,56 +626,32 @@ class Api:
     def add_project(self, name: str, root: str, description: str) -> dict:
         """Register + index. Mirrors the MCP register_project tool's rules so
         the app and the assistant can never disagree about validity."""
-        import re
+        from memory_mcp.projects import ProjectError, register
 
         try:
-            import yaml
-        except ImportError:
-            return _err("PyYAML missing.")
-
-        slug = (name or "").strip().lower()
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", slug):
-            return _err("Name must be lowercase letters, digits and hyphens (e.g. my-app).")
-        folder = Path((root or "").strip()).expanduser()
-        if not folder.is_absolute() or not folder.is_dir():
-            return _err("Pick an existing project folder.")
-        if not (description or "").strip():
-            return _err("Add a one-line description -- it shows in briefings.")
-
-        registry = ROOT / "config" / "projects.yaml"
-        data = (yaml.safe_load(registry.read_text(encoding="utf-8")) or {}) if registry.exists() else {}  # noqa: E501
-        projects = data.get("projects") or {}
-
-        resolved = folder.resolve()
-        for other, spec in projects.items():
-            if other == slug:
-                continue
-            other_root = str((spec or {}).get("root", ""))
-            other_path = Path(other_root) if Path(other_root).is_absolute() else ROOT / other_root
-            try:
-                if other_path.resolve() == resolved:
-                    return _err(f"That folder is already registered as '{other}'.")
-            except OSError:
-                continue
-
-        existing = projects.get(slug) or {}
-        projects[slug] = {
-            "root": str(resolved),
-            "description": description.strip(),
-            "extra_ignore_dirs": existing.get("extra_ignore_dirs", []),
-            "include_only": existing.get("include_only", []),
-        }
-        data["projects"] = projects
-        registry.write_text(
-            "# rememory project registry (yours; gitignored).\n"
-            "# Managed by the app and the register_project tool -- hand-editing also works.\n"
-            + yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-            encoding="utf-8",
-        )
+            slug = register(name or "", root or "", description or "")
+        except ProjectError as exc:
+            return _err(f"{exc}"[:1].upper() + f"{exc}"[1:])
 
         indexed = self.sync_project(slug)
         return _ok(f"'{slug}' registered and indexed." if indexed.get("ok")
                    else f"'{slug}' registered; indexing needs a retry.")
+
+    def rename_project(self, name: str, new_name: str = "", new_root: str = "") -> dict:
+        """Change a project's name and/or folder; memories and index follow."""
+        cmd = [_uv(), "run", "--directory", str(ROOT), "python", "-m", "memory_mcp.projects",
+               "rename", name]
+        if new_name:
+            cmd += ["--name", new_name]
+        if new_root:
+            cmd += ["--root", new_root]
+        r = _run(cmd, timeout=900)
+        if r is None or r.returncode != 0:
+            detail = (r.stderr or "").strip().splitlines()[-1:] if r else []
+            return _err(detail[0] if detail else f"Could not change '{name}'.")
+        slug = (new_name or name).strip().lower()
+        synced = not new_root or self.sync_project(slug).get("ok")
+        return _ok(f"'{slug}' updated." if synced else f"'{slug}' updated; indexing needs a retry.")
 
     def remove_project(self, name: str) -> dict:
         """Unregister and purge its DERIVED chunks. Memories are kept on

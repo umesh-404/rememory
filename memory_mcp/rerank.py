@@ -24,14 +24,18 @@ A search must never fail because its second stage did.
 
 from __future__ import annotations
 
-import asyncio
 import math
 import sys
 import time
-
-import httpx
+from typing import TYPE_CHECKING
 
 from indexer.config import Config
+
+# httpx costs ~0.4 s to import and asyncio ~0.07 s, which a hook
+# (memory_mcp/recall.py) cannot spend: it uses only request() and probability()
+# and does its own HTTP.
+if TYPE_CHECKING:
+    import httpx
 
 
 class Reranker:
@@ -61,22 +65,23 @@ class Reranker:
             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
         )
 
-    async def _score_one(self, client: httpx.AsyncClient, query: str, doc: str) -> float | None:
-        resp = await client.post(
-            f"{self.base_url}/api/generate",
-            json={
-                "model": self.model,
-                "prompt": self._prompt(query, doc),
-                "raw": True,
-                "stream": False,
-                "options": {"temperature": 0, "num_predict": 1, "num_ctx": 8192},
-                "logprobs": True,
-                "top_logprobs": 20,
-                "keep_alive": self.keep_alive,
-            },
-        )
-        resp.raise_for_status()
-        logprobs = resp.json().get("logprobs") or []
+    def request(self, query: str, doc: str) -> dict:
+        """Body for Ollama's /api/generate that scores one document."""
+        return {
+            "model": self.model,
+            "prompt": self._prompt(query, doc),
+            "raw": True,
+            "stream": False,
+            "options": {"temperature": 0, "num_predict": 1, "num_ctx": 8192},
+            "logprobs": True,
+            "top_logprobs": 20,
+            "keep_alive": self.keep_alive,
+        }
+
+    @staticmethod
+    def probability(answer: dict) -> float | None:
+        """P(relevant) from Ollama's answer to request()."""
+        logprobs = answer.get("logprobs") or []
         if not logprobs:
             return None
         yes = no = None
@@ -92,7 +97,16 @@ class Reranker:
         e_no = math.exp(no) if no is not None else 0.0
         return e_yes / (e_yes + e_no) if (e_yes + e_no) else 0.0
 
+    async def _score_one(self, client: httpx.AsyncClient, query: str, doc: str) -> float | None:
+        resp = await client.post(f"{self.base_url}/api/generate", json=self.request(query, doc))
+        resp.raise_for_status()
+        return self.probability(resp.json())
+
     async def _score_batch(self, query: str, docs: list[str]) -> list[float | None]:
+        import asyncio
+
+        import httpx
+
         sem = asyncio.Semaphore(self.concurrency)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
 
@@ -118,6 +132,9 @@ class Reranker:
         """
         if not self.enabled or self._dead or len(results) < 2:
             return results
+        import asyncio
+
+        import httpx
 
         window = max(self.candidates, pool_size or 0)
         pool = results[:window]

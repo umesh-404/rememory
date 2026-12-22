@@ -6,13 +6,20 @@ Racing two of them means concurrent delete-then-write of the same points --
 Qdrant tolerates it, but the interleaving can transiently drop chunks. All
 three paths therefore go through this one lock.
 
-O_EXCL creation is atomic on every platform we care about. A lock older than
-STALE_SECONDS belongs to a crashed run and is stolen.
+O_EXCL creation is atomic on every platform we care about. A lock whose holder
+process is gone, or that is older than STALE_SECONDS, belongs to a dead run and
+is stolen.
+
+Dead holders are routine, not rare: the MCP server syncs in a daemon thread, so
+a client that closes mid-sync (a large project takes minutes) ends the process
+without the release below ever running. Waiting out STALE_SECONDS then left the
+next session unable to refresh its index for five minutes.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,6 +41,36 @@ def heartbeat() -> None:
 LOCK_PATH = Path(__file__).resolve().parent.parent / "data" / ".index.lock"
 
 
+def holder_is_dead(lock: Path) -> bool:
+    """True only when the pid in the lock names no running process. Anything
+    unclear (pid not written yet, not ours to query, reused) counts as alive
+    and is left to the age check."""
+    try:
+        pid = int(lock.read_text())
+    except (OSError, ValueError):
+        return False
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+        return False
+    # Not os.kill: on Windows signal 0 is CTRL_C_EVENT, which it would send.
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no such pid
+    # An exited process someone still holds a handle to opens fine but is signaled.
+    ended = kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0
+    kernel32.CloseHandle(ctypes.c_void_p(handle))
+    return ended
+
+
 @contextmanager
 def index_lock():
     """Yield True if the lock was acquired (caller must do the work), False if
@@ -51,7 +88,7 @@ def index_lock():
                 age = time.time() - LOCK_PATH.stat().st_mtime
             except OSError:  # vanished between exists-check and stat: retry once
                 age = STALE_SECONDS + 1
-            if age >= STALE_SECONDS:
+            if age >= STALE_SECONDS or holder_is_dead(LOCK_PATH):
                 LOCK_PATH.unlink(missing_ok=True)
                 try:
                     fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)

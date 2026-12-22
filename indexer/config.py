@@ -91,6 +91,9 @@ class Project:
     # Optional `facts:` block -- extractors for repo facts agents otherwise
     # guess (id sequences, constants, cross-file checks). See memory_mcp/facts.py.
     facts: dict = field(default_factory=dict, hash=False, compare=False)
+    # Names and folders it had before; see memory_mcp/projects.py.
+    aliases: tuple[str, ...] = ()
+    former_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,12 @@ class Config:
     collections: dict[str, str] = field(
         default_factory=lambda: {"code": "code", "docs": "docs", "memory": "memory"}
     )
+
+    def resolve(self, name: str) -> str:
+        """The current name of a project that may be given by a former one."""
+        if name in self.projects:
+            return name
+        return next((p.name for p in self.projects.values() if name in p.aliases), name)
 
 
 @lru_cache(maxsize=1)
@@ -214,6 +223,8 @@ def load_config() -> Config:
             extra_ignore_dirs=tuple(spec.get("extra_ignore_dirs") or ()),
             include_only=tuple(spec.get("include_only") or ()),
             facts=dict(spec.get("facts") or {}),
+            aliases=tuple(spec.get("aliases") or ()),
+            former_roots=tuple(Path(r) for r in spec.get("former_roots") or ()),
         )
 
     return Config(

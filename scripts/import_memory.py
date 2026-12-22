@@ -76,6 +76,10 @@ def main() -> int:
     store.verify()
     client = store.client
 
+    # A backup taken before a rename holds the old name.
+    for p in points:
+        p["payload"]["project"] = cfg.resolve(p["payload"].get("project", "?"))
+
     # Memories from projects no longer in the registry restore fine but are
     # half-usable: project-filtered search rejects the name and update_memory
     # refuses it. Say so up front instead of leaving them silently crippled.

@@ -19,10 +19,11 @@ may print() to stdout; diagnostics go to stderr.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 # Auto-update check FIRST, before any project module is imported: if a newer
 # version is pulled, the process re-execs so the freshly pulled code -- not a
@@ -54,29 +55,37 @@ from indexer.config import CONFIG_DIR as ROOT_CONFIG  # noqa: E402
 from indexer.config import load_config  # noqa: E402
 from indexer.discovery import duplicate_report  # noqa: E402
 
+from . import dream  # noqa: E402
+from .automemory import add_notes  # noqa: E402
+from .briefing import excerpt_lines  # noqa: E402
 from .memories import MemoryError, MemoryStore  # noqa: E402
 from .search import INTENT_POOL, Searcher, intent_types, prefer_types  # noqa: E402
 
 cfg = load_config()
 app = FastMCP(
     "rememory",
+    # With tool search on, this text and the tool NAMES are all Claude sees at
+    # startup, so the words it would search for come first. Kept free of
+    # anything that varies between sessions: it sits in the cached prefix.
     instructions=(
-        "Local development memory: semantic+lexical search over indexed source "
-        "code, documentation, and stored knowledge for registered projects. "
-        f"Registered projects: {', '.join(cfg.projects)}. "
-        "Search before assuming; store durable knowledge after significant work. "
-        "AT SESSION START: call find_project with the working directory -- if it "
-        "is already registered, continue with get_briefing (never re-register); "
-        "if not, offer to create a knowledge base with register_project. "
-        "(Skip get_briefing if a 'rememory briefing' was already injected.) "
-        "Saving effort: get_symbol returns one function plus its callers instead "
-        "of a whole file; tests_for names the tests covering a file so you run "
-        "those, not the full suite; lookup_error checks for a known fix before "
-        "you investigate a failure; repo_facts answers migration heads, CI gates, "
-        "commands and next ID numbers (take IDs with reserve_id). With other "
-        "agents in the same tree, claim_files before editing. "
-        "Memories can go stale: when one contradicts the code or a newer "
-        "decision, fix it (update_memory / retire_memory) instead of trusting it."
+        "Project memory and code search: past decisions, bug root causes, known "
+        "error fixes, recipes, session handoffs, source code, specs and docs, for "
+        f"the registered projects {', '.join(sorted(cfg.projects))}. "
+        "Find past work: search_memory before non-trivial work, lookup_error when a "
+        "command or test fails, get_memory for one memory in full. "
+        "Find code: search_code (by meaning or name), get_symbol (one function plus "
+        "its callers, instead of a whole file), tests_for (the tests covering a "
+        "file, instead of the full suite). Find specs, ADRs and guides: search_docs. "
+        "Repo facts: repo_facts (migration heads, CI gates, commands, next ID "
+        "numbers), reserve_id (take an ID). "
+        "Parallel agents in one tree: claim_files before editing, list_claims, "
+        "release_files. "
+        "Session start: get_briefing, unless a 'rememory briefing' is already in "
+        "context; find_project tells which project a directory belongs to, and "
+        "register_project adds one (offer it, never re-register). "
+        "After significant work: store_memory; when wrapping up: save_session. "
+        "Memories can go stale: when one contradicts the code or a newer decision, "
+        "believe the newer source and fix it with update_memory or retire_memory."
     ),
 )
 
@@ -95,6 +104,15 @@ def _tool(**kwargs):
     return app.tool(structured_output=False, **kwargs)
 
 
+def _text(value: str | int | list[str] | None) -> str | None:
+    """A list or number where text is expected. One save_session in five was
+    failing schema validation on a list of next steps, and the agent then had
+    to send the whole handoff again."""
+    if isinstance(value, list):
+        return "\n".join(f"{i}. {v}" for i, v in enumerate(value, 1))
+    return None if value is None else str(value)
+
+
 def _reload_config() -> None:
     """Hot-reload configuration after register_project edits projects.yaml.
 
@@ -103,11 +121,22 @@ def _reload_config() -> None:
     the client restarts the server -- the exact papercut register_project
     exists to remove.
     """
-    global cfg
+    global cfg, _REGISTRY_MTIME
     load_config.cache_clear()
+    _REGISTRY_MTIME = _registry_mtime()
     cfg = load_config()
     searcher.cfg = cfg
     memory_store.cfg = cfg
+
+
+def _registry_mtime() -> float:
+    try:
+        return (ROOT_CONFIG / "projects.yaml").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+_REGISTRY_MTIME = _registry_mtime()
 
 
 def _dump(data: Any) -> str:
@@ -115,10 +144,49 @@ def _dump(data: Any) -> str:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
-def _results(results) -> str:
+# Search results carry the best hits whole and only the opening of the rest.
+# Over 21 real queries the old "every body whole" answers averaged 20,000 chars
+# and one passed 50,000, where Claude Code saves the result to a file instead
+# of showing it. 12,000 chars of bodies is a typical memory search uncut, or
+# the two largest code chunks.
+BODY_BUDGET = 12_000
+FIRST_BODY_MAX = 24_000  # the top hit may exceed the budget (expand=true), not without end
+EXCERPT_CHARS = 400
+WEAK_RERANK = 0.3        # the reranker says it does not answer the query
+
+_REST = {
+    "code": "get_symbol returns a whole symbol, or read the file at `location`",
+    "docs": "read the file at `location`",
+    "memory": "get_memory(id), or the file at `location`, has the whole text",
+}
+
+
+def _pack(results, detail: str = "full") -> tuple[list[dict[str, Any]], bool]:
+    """Results as dicts within BODY_BUDGET, and whether any body was cut."""
+    items, cut, room = [], False, BODY_BUDGET
+    for i, r in enumerate(results):
+        item = r.to_dict()
+        size = len(r.content)
+        whole = detail == "full" and (
+            size <= FIRST_BODY_MAX if i == 0
+            else size <= room and r.extra.get("rerank", 1.0) >= WEAK_RERANK)
+        if whole or size <= EXCERPT_CHARS:
+            room -= size
+        else:
+            item["excerpt"] = excerpt_lines(item.pop("content"), EXCERPT_CHARS)
+            cut = True
+        items.append(item)
+    return items, cut
+
+
+def _results(results, collection: str, detail: str = "full", note: str | None = None) -> str:
     if not results:
         return "No results. Try broader wording, or drop filters."
-    return _dump([r.to_dict() for r in results])
+    items, cut = _pack(results, detail)
+    notes = [note] if note else []
+    if cut:
+        notes.append(f"Hits with `excerpt` are cut: {_REST[collection]}.")
+    return _dump({"note": " ".join(notes), "results": items} if notes else items)
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -162,6 +230,17 @@ def _guard(fn):
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        # Another session (or the app) may have added, renamed or moved a
+        # project since this server started. One stat per call.
+        if _registry_mtime() != _REGISTRY_MTIME:
+            try:
+                _reload_config()
+            except (Exception, SystemExit) as exc:
+                # A half-saved hand edit must not end the server; the last good
+                # configuration serves until the file changes again.
+                print(f"projects.yaml not reloaded: {exc}", file=sys.stderr)
+        if isinstance(kwargs.get("project"), str):
+            kwargs["project"] = cfg.resolve(kwargs["project"])
         try:
             return fn(*args, **kwargs)
         except EmbeddingError as exc:
@@ -215,7 +294,7 @@ _FRESH_TRIED: dict[str, tuple[float, frozenset]] = {}
 
 
 def _fresh_search(collection: str, query: str, project: str, *, limit: int,
-                  filters: dict, expand: bool) -> str:
+                  filters: dict, expand: bool, detail: str) -> str:
     """Search, verify the hits against the files on disk, and if any are
     stale re-sync the project and search again -- so agents no longer need to
     remember sync_index, and stop acting on code that has since changed."""
@@ -260,14 +339,10 @@ def _fresh_search(collection: str, query: str, project: str, *, limit: int,
                     "these results reflect the current files." if not stale else
                     f"Re-synced, but {stale} result(s) are still flagged `stale` (another "
                     f"sync was busy or a file failed) -- read those files directly.")
-    if not results:
-        return _results(results)
-    if note:
-        return _dump({"note": note, "results": [r.to_dict() for r in results]})
-    return _results(results)
+    return _results(results, collection, detail, note)
 
 
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Search code", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def search_code(
     query: str,
@@ -276,37 +351,33 @@ def search_code(
     symbol_type: str | None = None,
     limit: int = 6,
     expand: bool = False,
+    detail: Literal["full", "concise"] = "full",
 ) -> str:
-    """Search indexed source code semantically and lexically (hybrid, then
-    cross-encoder reranked for precision).
+    """Search source code by meaning or exact name: find where something is
+    implemented, existing functions, classes, patterns and wiring, before
+    writing new code. Returns file:line locations you can open directly.
 
-    Use this to find how something is implemented before writing new code:
-    existing functions, classes, patterns, wiring. The query can be natural
-    language ("how are calls routed to an agent") or an exact symbol name
-    ("VoiceRouter") -- both work, and exact identifiers rank highly. Each
-    result's `rerank` field (0-1) is the model's judgment that it actually
-    answers the query -- treat results below ~0.3 with skepticism.
+    query: natural language ("how are calls routed to an agent") or a symbol
+    ("VoiceRouter"). Filters: language ("python", "typescript"), symbol_type
+    ("function", "class", "method", "interface", "module"). expand=true merges
+    each hit with its neighbouring chunks.
+    detail: "full" gives the best hits whole and weaker ones as an `excerpt`;
+    "concise" gives excerpts only (locating, not reading).
 
-    project is required (one of the registered projects). Optionally filter by
-    language (e.g. "python", "typescript") or symbol_type ("function", "class",
-    "method", "interface", "module"). Set expand=true to merge each hit with
-    its neighbouring chunks for surrounding context. Results include file:line
-    locations you can open directly.
-
-    Freshness is handled for you: every returned file is re-hashed, and if any
-    changed since it was indexed the project is re-synced and the search re-run
-    before answering. A hit still marked `stale` means the sync could not finish
-    in time -- read the actual file before relying on it.
+    `rerank` (0-1) judges whether the hit answers the query; doubt anything
+    below ~0.3. Changed files are re-synced before answering; a hit still marked
+    `stale` was not, so read the actual file before relying on it.
     """
     if err := _bad_project(project):
         return err
     return _fresh_search(
         "code", query, project, limit=_clamp(limit, 1, 25),
         filters={"language": language, "symbol_type": symbol_type}, expand=expand,
+        detail=detail,
     )
 
 
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Search docs", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def search_docs(
     query: str,
@@ -314,29 +385,29 @@ def search_docs(
     doc_type: str | None = None,
     limit: int = 6,
     expand: bool = False,
+    detail: Literal["full", "concise"] = "full",
 ) -> str:
-    """Search indexed documentation: specs, READMEs, ADRs, guides, schema docs
-    (hybrid retrieval, then cross-encoder reranked).
+    """Search documentation: specs, requirements, ADRs, READMEs, guides, schema and
+    API docs -- "what did we specify / decide / document about X". `symbol` is
+    the heading trail ("TRD > Telephony > Fallback"), so you can cite the section.
 
-    Use this to answer "what did we specify/decide/document" questions --
-    requirements, data models, flows, operational rules. Results carry the
-    heading trail (e.g. "TRD > Telephony > Fallback") so you can cite the
-    exact section, and a `rerank` score (0-1) judging whether the section
-    actually answers the query.
-
-    project is required. doc_type optionally narrows to one of: readme, adr,
-    openapi, schema, guide, changelog. Set expand=true to include each hit's
-    neighbouring sections for fuller context.
+    doc_type narrows to: readme, adr, openapi, schema, guide, changelog.
+    expand=true includes each hit's neighbouring sections.
+    detail: "full" gives the best hits whole and weaker ones as an `excerpt`;
+    "concise" gives excerpts only.
+    `rerank` (0-1) judges whether the section answers the query. A hit marked
+    `stale` changed since it was indexed: read the actual file.
     """
     if err := _bad_project(project):
         return err
     return _fresh_search(
         "docs", query, project, limit=_clamp(limit, 1, 25),
-        filters={"doc_type": doc_type}, expand=expand,
+        filters={"doc_type": doc_type}, expand=expand, detail=detail,
     )
 
 
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Search memory", meta={"anthropic/alwaysLoad": True},
+       annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def search_memory(
     query: str,
@@ -344,24 +415,25 @@ def search_memory(
     memory_type: str | None = None,
     include_superseded: bool = False,
     limit: int = 6,
+    detail: Literal["full", "concise"] = "full",
 ) -> str:
-    """Search knowledge stored from previous development sessions: architecture
-    decisions, bug investigations, feature/API summaries, deployment notes.
-
-    CHECK THIS FIRST when starting non-trivial work -- a past session may have
-    already made the relevant decision or solved the same problem. Omit
-    `project` to search across ALL projects (useful for "have I solved this
-    anywhere before?").
+    """Search project memory: past decisions and why, bug root causes, fixes,
+    recipes, feature/API summaries, deployment and vendor notes from earlier
+    sessions. CHECK THIS FIRST when starting non-trivial work -- the decision may
+    be made or the problem solved already. Omit `project` to search all projects.
 
     memory_type narrows to: decision, feature, api, bug, deployment,
-    implementation, design, fix, recipe, vendor. Superseded versions are
-    excluded unless include_superseded=true. Without a type, "how do I ..." /
-    "recipe" queries put matching recipes first and error queries put matching
-    fixes first.
+    implementation, design, fix, recipe, vendor. Superseded versions are left out
+    unless include_superseded=true. "How do I ..." queries put recipes first and
+    error queries put fixes first.
+    detail: "full" gives the best hits whole and weaker ones as an `excerpt`
+    (get_memory returns the rest); "concise" gives excerpts only.
 
-    A memory is a claim from the past, not ground truth: each result carries
-    age_days. If one disagrees with the code, CLAUDE.md or a newer memory,
-    believe the newer source and fix the memory (update_memory/retire_memory).
+    A memory is a claim from the past, not ground truth. Check `age_days`,
+    `evidence` and any SUSPECT or EXPIRED label; if one disagrees with the code,
+    CLAUDE.md or a newer memory, believe the newer source and fix the memory
+    (update_memory / retire_memory). `rerank` below ~0.3 means it probably does
+    not answer the query.
     """
     if err := _bad_project(project):
         return err
@@ -381,7 +453,8 @@ def search_memory(
         results = searcher.search("memory", query, project=project,
                                   limit=limit, filters=filters)
     _label_memories(results)
-    return _results(results)
+    results = add_notes(searcher, results, query, project, limit, memory_type)
+    return _results(results, "memory", detail)
 
 
 def _label_memories(results) -> None:
@@ -425,7 +498,16 @@ def _label_memories(results) -> None:
 
 
 # ---------------------------------------------------------------------- memory
-@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+def _ignored_deps(m) -> dict[str, Any]:
+    if not m.ignored_depends_on:
+        return {}
+    return {"ignored_depends_on": m.ignored_depends_on,
+            "depends_on_note": f"Saved without these. If one is a typo, "
+                               f"update_memory({m.id[:8]!r}, depends_on=[the full correct list])."}
+
+
+@_tool(title="Store memory", meta={"anthropic/alwaysLoad": True},
+       annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def store_memory(
     project: str,
@@ -438,45 +520,33 @@ def store_memory(
     depends_on: list[str] | None = None,
     evidence: str | None = None,
     source_url: str | None = None,
-    recheck_after: str | None = None,
+    recheck_after: str | int | None = None,
     error_signature: str | None = None,
 ) -> str:
-    """Store a piece of durable development knowledge for future sessions.
-
-    Use this after completing significant work: an architecture decision (and
-    its WHY), a bug root cause, a feature summary, an API contract, deployment
-    findings. Write it self-contained -- a future session has no context from
-    this conversation. Do NOT store conversation transcripts, trivia, or
-    anything derivable by reading the code; store conclusions.
+    """Save knowledge to project memory for future sessions: a decision and its WHY,
+    a bug root cause, an error fix, a working recipe, a feature or API summary,
+    deployment findings. Use after significant work. Write it self-contained (the
+    next session has none of this conversation) and store conclusions, not
+    transcripts, trivia or what the code already says.
 
     memory_type: decision | feature | api | bug | deployment | implementation | design
-      | fix (an error and its fix -- set error_signature to the distinctive error
-        text; lookup_error finds it next time)
-      | recipe (an exact command sequence that WORKED -- deploy, git, test runs)
-      | vendor (a third-party price/rate/API behaviour -- requires source_url and
-        evidence; expires after 30 days unless recheck_after says otherwise).
-    Keep content focused (40-8000 chars). Add 2-5 lowercase tags for browsing.
-    Returns the stored memory's id -- reference it in update/delete.
+      | fix (needs error_signature: the distinctive error text, for lookup_error)
+      | recipe (an exact command sequence that WORKED)
+      | vendor (a third-party price/rate/API behaviour; needs source_url and
+        evidence, expires after 30 days unless recheck_after says otherwise).
+    content: 40-8000 chars, one topic. tags: 2-5, lowercase.
+    depends_on: EXISTING repo-relative paths (optionally path::Symbol) this is
+      about; when one changes the memory is flagged suspect.
+    evidence: tested | read-at-source | reported | inferred.
+    recheck_after: ISO date, or days from now.
+    supersedes: id of the memory this one REPLACES; it is retired in the same
+      call. Writing "supersedes D-123" in the content does the same for the
+      active memory whose title carries that id.
 
-    depends_on: repo paths (optionally path::Symbol) this knowledge is ABOUT.
-    When one changes, the memory is automatically flagged suspect -- give it for
-    any memory describing how specific code works.
-    evidence: tested | read-at-source | reported | inferred -- how you know.
-    recheck_after: ISO date or a number of days after which it must be re-verified.
-    Writing "supersedes D-123" (any ID-123 form) in the content automatically
-    retires the active memory whose title carries that id.
-
-    If a very similar active memory already exists the store is rejected with
-    its id -- update_memory that id if yours replaces it, or retry with
-    allow_duplicate=true only if the two are genuinely distinct facts.
-
-    supersedes: id of an existing memory this one REPLACES (e.g. a new decision
-    that reverses an old one). The old one is marked superseded in the same
-    call, so no stale version is left active.
-
-    The response lists `related` active memories on the same topic. READ THEM:
-    if your new memory makes any of them wrong, retire_memory or update_memory
-    it now -- this is how stale facts stop outliving the change that killed them.
+    A near-duplicate is rejected with the existing id: update_memory that one, or
+    retry with allow_duplicate=true if the facts are genuinely distinct. READ the
+    `related` memories in the response and retire_memory or update_memory any
+    that this one makes wrong.
     """
     if supersedes:
         try:
@@ -493,13 +563,14 @@ def store_memory(
             project=project, memory_type=memory_type, title=title,
             content=content, tags=tags, allow_duplicate=allow_duplicate,
             supersedes=supersedes, depends_on=depends_on, evidence=evidence,
-            source_url=source_url, recheck_after=recheck_after,
+            source_url=source_url, recheck_after=_text(recheck_after),
             error_signature=error_signature,
         )
     except MemoryError as exc:
         return f"REJECTED: {exc}"
     out: dict[str, Any] = {"stored": m.id, "title": m.title, "type": m.memory_type,
                            "project": m.project}
+    out |= _ignored_deps(m)
     auto = m.auto_superseded or {}
     if auto.get("retired"):
         out["auto_superseded"] = auto["retired"]
@@ -522,7 +593,8 @@ def store_memory(
     return _dump(out)
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False, openWorldHint=False))  # noqa: E501
+@_tool(title="Update memory",
+       annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def update_memory(
     memory_id: str,
@@ -532,22 +604,20 @@ def update_memory(
     depends_on: list[str] | None = None,
     evidence: str | None = None,
     source_url: str | None = None,
-    recheck_after: str | None = None,
+    recheck_after: str | int | None = None,
     error_signature: str | None = None,
     fix_paths: dict[str, str] | None = None,
 ) -> str:
-    """Revise an existing memory when it is outdated or wrong.
+    """Edit, correct or rewrite an existing memory that is outdated or wrong.
 
-    The old version is kept and marked superseded (history is preserved, like
-    an ADR trail); a new active version is created and its NEW id returned.
-    Changing ONLY the title and/or tags keeps the same id (the knowledge did
-    not change; references to the id stay valid).
-    Provide only the fields that change. If you only have a vague recollection
-    of the memory, find its exact id via list_memories or search_memory first.
+    Give only the fields that change. New content creates a new active version
+    with a NEW id (returned) and keeps the old one as superseded history;
+    changing ONLY title/tags keeps the id. Find the id with search_memory or
+    list_memories first.
 
     fix_paths: {"old/path.py": "new/path.py"} rewrites file references after a
-    rename/move, in place (same id, no new version), in the content and in
-    depends_on. Use it alone, without other fields.
+    rename or move, in place (same id), in the content and depends_on. Use it
+    alone, without other fields.
     """
     if fix_paths:
         if any(v is not None for v in (title, content, tags, depends_on, evidence,
@@ -560,24 +630,25 @@ def update_memory(
     try:
         m = memory_store.update(memory_id, title=title, content=content, tags=tags,
                                 depends_on=depends_on, evidence=evidence,
-                                source_url=source_url, recheck_after=recheck_after,
+                                source_url=source_url, recheck_after=_text(recheck_after),
                                 error_signature=error_signature)
     except MemoryError as exc:
         return f"REJECTED: {exc}"
     if m.id == memory_store.resolve_id(memory_id):
         return _dump({"updated_in_place": m.id, "title": m.title,
                       "note": "Only the title/tags changed, so the id is unchanged."})
-    return _dump({"superseded": memory_id, "new_id": m.id, "title": m.title})
+    return _dump({"superseded": memory_id, "new_id": m.id, "title": m.title,
+                  **_ignored_deps(m)})
 
 
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Get memory", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def get_memory(memory_id: str) -> str:
-    """Fetch ONE memory's FULL content and metadata by id (full, or the 8-char short form).
+    """Read ONE memory in full by id (full or 8-character short form): content,
+    metadata, dependencies and revision links.
 
-    Use before update_memory when you need the complete existing text (search
-    and list return previews/snippets; this returns everything), or to follow
-    a supersedes/superseded_by link through a memory's revision history.
+    Use it when a search result was cut to an `excerpt`, before update_memory,
+    or to follow supersedes / superseded_by through a memory's history.
     """
     try:
         point = memory_store._get(memory_id)
@@ -588,14 +659,16 @@ def get_memory(memory_id: str) -> str:
     return _dump(payload)
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
+@_tool(title="Delete memory permanently", meta={"anthropic/requiresUserInteraction": True},
+       annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
 @_guard
 def delete_memory(memory_id: str) -> str:
-    """Permanently delete ONE memory by exact id. Irreversible.
+    """Permanently delete ONE memory by id. Irreversible; Claude Code
+    asks the user to approve every call.
 
-    Only for memories that are actively harmful (wrong AND misleading) or were
-    stored by mistake. For merely outdated knowledge use update_memory, which
-    preserves history. There is deliberately no bulk delete.
+    Only for memories that are harmful (wrong AND misleading) or stored by
+    mistake. For outdated knowledge use retire_memory or update_memory, which
+    keep history. There is deliberately no bulk delete.
     """
     try:
         result = memory_store.delete(memory_id)
@@ -604,18 +677,17 @@ def delete_memory(memory_id: str) -> str:
     return _dump(result)
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(title="Retire memory",
+       annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def retire_memory(memory_id: str, reason: str, replaced_by: str | None = None) -> str:
-    """Mark a memory as no longer true, WITHOUT writing a replacement.
+    """Mark a memory as outdated / no longer true, WITHOUT writing a replacement.
 
-    Use when a memory is outdated and there is nothing to rewrite it into --
-    the feature was removed, the decision was reversed by another memory
-    (pass that memory's id as replaced_by), the file it describes is gone.
-    Non-destructive: the content and your reason stay in history
-    (include_superseded=true shows it); it just stops appearing as current
-    knowledge in searches and briefings. Prefer this over delete_memory.
-    Ids may be the 8-character short form shown in briefings and reviews.
+    For when there is nothing to rewrite it into: the feature was removed, the
+    file is gone, or another memory reversed it (pass that id as replaced_by).
+    Non-destructive: content and reason stay in history
+    (include_superseded=true), but it stops appearing in searches and
+    briefings. Prefer this over delete_memory. Short 8-character ids work.
     """
     try:
         return _dump(memory_store.retire(memory_id, reason=reason, replaced_by=replaced_by))
@@ -623,40 +695,40 @@ def retire_memory(memory_id: str, reason: str, replaced_by: str | None = None) -
         return f"REJECTED: {exc}"
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
+@_tool(title="Confirm memory",
+       annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))
 @_guard
 def confirm_memory(memory_id: str) -> str:
-    """Record that you checked a flagged memory against the current code/docs
-    and it is STILL TRUE. review_memories and briefings stop flagging it:
-    files it names that are missing right now are accepted (only a file that
-    goes missing later re-flags it), a passed recheck date is cleared, and
-    dependency hashes are refreshed. A newer memory that replaces it still
-    flags it."""
+    """Verify a flagged (suspect, stale, expired) memory: record that you checked it
+    against the current code/docs and it is STILL TRUE, so review_memories and
+    briefings stop flagging it.
+
+    Files it names that are missing right now are accepted (only one that goes
+    missing later re-flags it), a passed recheck date is cleared, dependency
+    hashes are refreshed. A newer memory that replaces it still flags it.
+    """
     try:
         return _dump(memory_store.confirm(memory_id))
     except MemoryError as exc:
         return f"REJECTED: {exc}"
 
 
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Review stale memories",
+       annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def review_memories(project: str, limit: int = 15, memory_id: str | None = None) -> str:
-    """List active memories that are PROBABLY STALE, with the reason for each.
+    """Find stale, outdated or contradicted memories, each with the reason it is
+    probably wrong. Use when the briefing shows 'Check before trusting', or
+    after a big change lands.
 
-    Flags: a newer memory says it replaces this one's id (or restates it
-    almost word for word), its own title says SUPERSEDED while it is still
-    active, a file it depends on changed, its recheck date passed, it names
-    repo files that no longer exist, or an operational note is old and never
-    re-confirmed. Merely sharing a topic (e.g. parts of one series) is not a
-    flag. For each one, check it against the code /
-    CLAUDE.md, then: update_memory (rewrite it), retire_memory (no longer
-    true), or confirm_memory (still true). Run it when the briefing shows
-    'Check before trusting', or after a big change lands.
+    Flags: a newer memory replaces or restates it, its title says SUPERSEDED
+    while it is active, a file it depends on changed, its recheck date passed,
+    it names files that no longer exist, or an operational note is old and never
+    re-confirmed. Strongest evidence first; `total` is how many are flagged in
+    all. Pass memory_id (full or short) to see why one memory is flagged.
 
-    Ordered by strength of evidence: contradictions, then missing files /
-    passed recheck dates, then changed files, then merely old. `total` is how
-    many are flagged in all. Pass memory_id (full or short) to see why one
-    specific memory is flagged.
+    Check each against the code / CLAUDE.md, then update_memory (rewrite),
+    retire_memory (no longer true) or confirm_memory (still true).
     """
     if err := _bad_project(project):
         return err
@@ -674,7 +746,7 @@ def review_memories(project: str, limit: int = 15, memory_id: str | None = None)
                   "next": "For each: update_memory, retire_memory, or confirm_memory."})
 
 
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="List memories", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def list_memories(
     project: str | None = None,
@@ -683,12 +755,11 @@ def list_memories(
     limit: int = 30,
     offset: int = 0,
 ) -> str:
-    """Browse stored memories (newest first) without a search query.
+    """Browse stored memories, newest first, without a search query: see what is
+    known about a project, or find a memory's id.
 
-    Use at the start of a session to see what is known about a project, or to
-    find a memory's id for update/delete. Filters: project, memory_type, and
-    include_superseded to see revision history. Paginated: the response
-    carries total/has_more; pass offset to fetch the next page.
+    Filters: project, memory_type, include_superseded (revision history).
+    Paginated: the response carries total/has_more; pass offset for the next page.
     """
     if err := _bad_project(project):
         return err
@@ -713,74 +784,56 @@ def list_memories(
 
 
 # ---------------------------------------------------------------- error fixes
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Look up an error",
+       annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def lookup_error(error: str, project: str | None = None, limit: int = 5) -> str:
-    """Has this error been seen and fixed before? CALL THIS FIRST when a
-    command, test or CI step fails, before investigating.
+    """Look up an error message, exception or failed command/test/CI step: has it
+    been seen and fixed before? CALL THIS FIRST when something fails, before
+    investigating.
 
     Paste the distinctive part of the error (a message, code, or the last line
-    of a traceback). Exact/substring matches against recorded error signatures
-    rank first, then semantic matches among stored fixes. When you fix a NEW
-    error, store it: store_memory(memory_type='fix', error_signature=<error
-    text>, content=<cause + fix>) so the next agent gets it in one step.
+    of a traceback). Recorded error signatures match first, then similar stored
+    fixes. When you fix a NEW error, store it: store_memory(memory_type='fix',
+    error_signature=<error text>, content=<cause + fix>).
     """
     if err := _bad_project(project):
         return err
-    import re as _re
+    from .recall import known_fixes
 
-    from qdrant_client import models as qm
-
-    def norm(t: str) -> str:
-        t = _re.sub(r"0x[0-9a-f]+|\b\d+\b", "#", t.lower())
-        return " ".join(_re.sub(r"[\\/][\w.\\/-]+", "/PATH", t).split())
-
-    needle = norm(error)[:400]
-    if len(needle) < 4:
+    if len(error.strip()) < 4:
         return "REJECTED: paste the distinctive part of the error (a message or code)."
-    must = [qm.FieldCondition(key="memory_type", match=qm.MatchValue(value="fix")),
-            qm.FieldCondition(key="status", match=qm.MatchValue(value="active"))]
-    if project:
-        must.append(qm.FieldCondition(key="project", match=qm.MatchValue(value=project)))
-    points, _ = memory_store.client.scroll(
-        collection_name="memory", scroll_filter=qm.Filter(must=must), limit=2000,
-        with_payload=True, with_vectors=False)
-    exact = []
-    for pt in points:
-        sig = norm((pt.payload or {}).get("error_signature") or "")
-        # sig-in-needle: the stored signature appears in the pasted output.
-        # needle-in-sig only for a needle long enough to be distinctive --
-        # "error" is a substring of almost every signature.
-        if sig and (sig in needle or (len(needle) >= 12 and needle in sig)):
-            pl = pt.payload or {}
-            exact.append({"id": str(pt.id), "match": "error signature",
-                          "project": pl.get("project"), "title": pl.get("title"),
-                          "error_signature": pl.get("error_signature"),
-                          "fix": pl.get("content")})
+    exact = [{"id": pt["id"], "match": "error signature", "project": pt["payload"].get("project"),
+              "title": pt["payload"].get("title"),
+              "error_signature": pt["payload"].get("error_signature"),
+              "fix": pt["payload"].get("content")}
+             for pt in known_fixes(cfg, error, project)]
     semantic = searcher.search("memory", error, project=project, limit=_clamp(limit, 1, 10),
                                filters={"memory_type": "fix", "status": "active"})
     seen = {e["id"] for e in exact}
-    sem = [dict(r.to_dict(), match="similar") for r in semantic
-           if r.id not in seen and r.extra.get("rerank", 1) >= 0.25]
+    sem, cut = _pack([r for r in semantic
+                      if r.id not in seen and r.extra.get("rerank", 1) >= 0.25][:limit])
     if not exact and not sem:
         return ("No known fix recorded for this error. Investigate; once fixed, store it with "
                 "store_memory(memory_type='fix', error_signature=..., content=cause + fix).")
-    return _dump({"known_fixes": exact[:limit], "similar": sem[:limit]})
+    out = {"known_fixes": exact[:limit], "similar": sem}
+    if cut:
+        out["note"] = f"Hits with `excerpt` are cut: {_REST['memory']}."
+    return _dump(out)
 
 
 # ------------------------------------------------------------------ repo facts
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Repo facts", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def repo_facts(project: str, topic: str | None = None) -> str:
-    """Facts agents get wrong when they guess, read live from the repo:
-    the alembic head (use as down_revision), the CI gate list, the next free
-    decision/ID number per configured sequence (plus pending reservations),
-    configured constants (e.g. append-only tables) and cross-file checks (e.g.
-    which rows every alarm code needs, and any currently missing).
+    """Repo facts read live, never guessed: the alembic/migration head (use as
+    down_revision), CI gates, toolchain and commands, the next free decision/ID
+    number per sequence (plus pending reservations), configured constants (e.g.
+    append-only tables) and cross-file checks (e.g. rows an alarm code still needs).
 
-    topic narrows the answer: alembic | ci | ids | constants | checks | notes,
-    or the name of one configured constant/check. Never guess these -- and
-    never take an ID number from here without reserve_id.
+    topic narrows the answer: alembic | ci | ids | constants | checks | notes, or
+    the name of one configured constant/check. Take ID numbers with reserve_id,
+    never from here.
     """
     if err := _bad_project(project):
         return err
@@ -794,16 +847,16 @@ def repo_facts(project: str, topic: str | None = None) -> str:
     return _dump(out)
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(title="Reserve an ID",
+       annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def reserve_id(project: str, sequence: str, agent: str = "", note: str = "") -> str:
-    """Atomically take the next free number in an ID sequence (e.g. the next
-    decision number D-791) so parallel agents never collide.
+    """Reserve the next free number in an ID sequence (e.g. the next decision or ADR
+    number, D-791) atomically, so parallel agents never collide.
 
-    Computes the highest number already used in the repo, then reserves the
-    next one above it AND above every earlier reservation -- in one locked
-    step shared by every agent on this machine. Say who you are (agent) and
-    what it is for (note); use the returned id, do not compute your own.
+    Goes above the highest number in the repo AND every earlier reservation on
+    this machine. Say who you are (agent) and what it is for (note); use the
+    returned id, do not compute your own.
     """
     if err := _bad_project(project):
         return err
@@ -826,18 +879,18 @@ def reserve_id(project: str, sequence: str, agent: str = "", note: str = "") -> 
 
 
 # ---------------------------------------------------------------- test mapping
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Tests covering a file",
+       annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def tests_for(project: str, path: str, start_line: int | None = None,
               end_line: int | None = None) -> str:
-    """Which tests cover this file (or these lines)? Use BEFORE running a slow
-    suite: run just these tests to check a change in minutes, not hours.
+    """Find which tests cover a file (or a line range). Use BEFORE running a slow
+    suite: run just these to check a change in minutes, not hours.
 
-    Answered from per-test coverage data (rememory ingests the project's
-    .coverage automatically after each run recorded with per-test contexts);
-    without that it falls back to a clearly-labelled heuristic (tests that
-    import the module or share its name) and tells you how to record contexts.
-    path is repo-relative, e.g. apps/api/engine/thinnest.py.
+    Answered from per-test coverage data, ingested automatically from the
+    project's .coverage; without that, a clearly-labelled heuristic (tests that
+    import the module or share its name) plus how to record contexts.
+    path is repo-relative, e.g. apps/api/engine/router.py.
     """
     if err := _bad_project(project):
         return err
@@ -853,18 +906,17 @@ def tests_for(project: str, path: str, start_line: int | None = None,
 
 
 # ------------------------------------------------------------- symbol lookup
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Get symbol", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def get_symbol(project: str, name: str, path: str | None = None,
                include_callers: bool = True, max_lines: int = 250) -> str:
-    """Exactly one function/class/method: its current body with line numbers,
-    who calls it, what it raises and what it calls -- instead of reading the
-    whole file.
+    """Get a function, class or method definition: its current body with line
+    numbers, its callers / usages, what it raises and what it calls -- instead of
+    reading the whole file.
 
-    name: the symbol ('lend_platform_line', 'VoiceRouter', 'VoiceRouter.route').
-    path: optional repo-relative file to disambiguate. The body is read LIVE
-    from disk (fresh even before the index syncs). Use the returned line range
-    for edits; callers are attributed to their enclosing function.
+    name: 'route_call', 'VoiceRouter' or 'VoiceRouter.route'. path: optional
+    repo-relative file to disambiguate. The body is read LIVE from disk, so it is
+    fresh even before the index syncs; use its line range for edits.
     """
     if err := _bad_project(project):
         return err
@@ -931,18 +983,18 @@ def get_symbol(project: str, name: str, path: str | None = None,
 
 
 # ------------------------------------------------------------------ file claims
-@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(title="Claim files", annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def claim_files(project: str, agent: str, paths: list[str], note: str = "",
                 ttl_minutes: int = 120, force: bool = False) -> str:
-    """Claim files/folders you are about to edit so parallel agents in the same
-    tree stay off them. CALL BEFORE EDITING when other agents may be working.
+    """Claim (lock) files or folders you are about to edit, so parallel agents in the
+    same tree stay off them. CALL BEFORE EDITING when other agents may be working.
 
-    agent: a stable name for yourself ('trial-agent', 'emails-agent'). paths:
-    repo-relative files or folders (a folder covers everything below it).
-    Paths already held by another agent come back as `conflicts` and are NOT
-    taken -- wait, pick other work, or coordinate; force=true only with the
-    user's say-so. Claims expire after ttl_minutes; release_files when done.
+    agent: a stable name for yourself ('emails-agent'). paths: repo-relative; a
+    folder covers everything below it. Paths another agent holds come back as
+    `conflicts` and are NOT taken -- wait, pick other work, or coordinate;
+    force=true only with the user's say-so. Claims expire after ttl_minutes;
+    release_files when done.
     """
     if err := _bad_project(project):
         return err
@@ -955,11 +1007,13 @@ def claim_files(project: str, agent: str, paths: list[str], note: str = "",
     return _dump(res)
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
+@_tool(title="Release files",
+       annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))
 @_guard
 def release_files(project: str, agent: str, paths: list[str] | None = None) -> str:
-    """Release your file claims when the edit is done (all of yours if paths
-    is omitted). Do this before finishing so others are not blocked."""
+    """Release (unlock) your file claims when the edit is done -- all of yours if
+    paths is omitted. Do this before finishing so others are not blocked.
+    """
     if err := _bad_project(project):
         return err
     from . import localdb
@@ -967,11 +1021,13 @@ def release_files(project: str, agent: str, paths: list[str] | None = None) -> s
     return _dump({"released": localdb.release(project, agent.strip(), paths)})
 
 
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="List file claims",
+       annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def list_claims(project: str, paths: list[str] | None = None) -> str:
-    """Who is editing what right now. Pass paths to ask about specific files
-    (e.g. before stopping a run or touching a shared module)."""
+    """List file claims: which agent is editing what right now. Pass paths to ask
+    about specific files (e.g. before stopping a run or touching a shared module).
+    """
     if err := _bad_project(project):
         return err
     from . import localdb
@@ -981,19 +1037,23 @@ def list_claims(project: str, paths: list[str] | None = None) -> str:
 
 
 # ---------------------------------------------------------------- registration
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Find project", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
-def find_project(path: str) -> str:
-    """Which knowledge base belongs to this directory? CALL THIS AT SESSION
-    START with the working directory, before registering anything.
+def find_project(path: str | None = None) -> str:
+    """Find which registered project a directory belongs to: the name to pass as
+    `project` to every other tool. Use at session start, before registering
+    anything. path defaults to the directory Claude Code was opened in.
 
-    If the directory (or a parent of it) is already registered, you get the
-    project name to use with every other tool -- continue with get_briefing;
-    do NOT register again. If nothing matches, the directory has no knowledge
-    base yet -- offer the user register_project.
+    If it matches, continue with get_briefing and do NOT register again. If not,
+    the directory has no knowledge base yet: offer the user register_project.
     """
     from pathlib import Path as _Path
 
+    # Claude Code sets this for the servers it starts. Our own working directory
+    # says nothing: it is rememory's folder in every session.
+    path = path or os.environ.get("CLAUDE_PROJECT_DIR")
+    if not path:
+        return "REJECTED: pass path, the session's working directory."
     try:
         target = _Path(path).expanduser().resolve()
     except OSError:
@@ -1012,95 +1072,46 @@ def find_project(path: str) -> str:
                 "next": f"Call get_briefing(project='{name}') to load its context "
                         f"-- this directory's knowledge base already exists.",
             })
+    gone = [f"{n} ({p.root})" for n, p in cfg.projects.items() if not p.root.exists()]
+    moved = (f"The folder of {', '.join(gone)} no longer exists; if this is that project, "
+             f"rename_project(project, new_root=...) keeps its memories. ") if gone else ""
     return (
         f"NOT REGISTERED: no knowledge base covers {target}. "
-        f"Registered projects: {', '.join(cfg.projects)}. "
+        f"Registered projects: {', '.join(cfg.projects)}. {moved}"
         f"Offer the user to create one with register_project."
     )
 
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
+@_tool(title="Register project",
+       annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))
 @_guard
 def register_project(
     name: str,
     root: str,
     description: str,
 ) -> str:
-    """Create (or repair) a rememory knowledge base for a project.
+    """Register a project: create (or repair) its rememory knowledge base and index
+    it. For "create a knowledge base for this project", "add this project to
+    rememory", or a project that is not registered -- offer it. Also the one-step
+    FIX when a registration is broken or its folder moved: re-register with the
+    correct root.
 
-    Call this when the user says anything like "create a knowledge base for
-    this project in rememory", "add this project to rememory", or when a
-    project you are working on is not in the registered list -- offer it.
-    Also the one-step FIX when a project's registration is broken or its
-    folder moved: re-registering with the correct root repairs it and
-    re-indexes.
+    name: short lowercase slug (letters/digits/hyphens), e.g. "my-app"; it becomes
+      the `project` argument of every other tool.
+    root: ABSOLUTE path to the project folder.
+    description: 1-2 sentences on what the project is, shown in briefings.
 
-    name: short lowercase slug (letters/digits/hyphens), e.g. "my-app".
-      This becomes the `project` argument for every other tool.
-    root: ABSOLUTE path to the project folder (e.g. the session's working
-      directory).
-    description: 1-2 sentences on what the project is -- shown in briefings.
-
-    Idempotent: registering an existing name updates its details and
-    re-indexes incrementally. Registration + first index happen immediately;
-    afterwards the background sync keeps the project current automatically.
+    Idempotent: an existing name is updated and re-indexed incrementally. The
+    first index runs now; background sync keeps it current afterwards.
     """
-    import re as _re
+    from .projects import ProjectError, register
 
-    import yaml as _yaml
-
-    slug = name.strip().lower()
-    if not _re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", slug):
-        return ("REJECTED: name must be a short lowercase slug "
-                "(letters, digits, hyphens), e.g. 'my-app'.")
-    from pathlib import Path as _Path
-
-    root_path = _Path(root).expanduser()
-    if not root_path.is_absolute():
-        return f"REJECTED: root must be an absolute path, got {root!r}."
-    if not root_path.is_dir():
-        return (f"REJECTED: {root_path} is not an existing directory. "
-                f"Pass the project's real folder (usually the session's cwd).")
-    if not description.strip():
-        return "REJECTED: give a 1-2 sentence description (shown in briefings)."
-
-    # Duplicate-root guard: one directory, one knowledge base. Registering the
-    # same folder under a second name would split its memories and index
-    # across two projects and double every sync.
-    resolved = root_path.resolve()
-    for existing_name, proj in cfg.projects.items():
-        if existing_name != slug and proj.root.resolve() == resolved:
-            return (
-                f"REJECTED: this directory is already registered as "
-                f"{existing_name!r}. Use that project (get_briefing/"
-                f"search_code with project='{existing_name}') instead of "
-                f"registering it twice."
-            )
-
-    registry = ROOT_CONFIG / "projects.yaml"
-    data = _yaml.safe_load(registry.read_text(encoding="utf-8")) if registry.exists() else None
-    data = data or {}
-    projects = data.get("projects") or {}
-    existed = slug in projects
-    previous = projects.get(slug) or {}
-    projects[slug] = {
-        "root": str(root_path),
-        "description": description.strip(),
-        "extra_ignore_dirs": previous.get("extra_ignore_dirs", []),
-        "include_only": previous.get("include_only", []),
-    }
-    # Keep any hand-written `facts:` block -- re-registering must not wipe it.
-    if previous.get("facts"):
-        projects[slug]["facts"] = previous["facts"]
-    data["projects"] = projects
-    registry.write_text(
-        "# rememory project registry (yours; gitignored).\n"
-        "# Managed by the register_project tool -- hand-editing also works.\n"
-        + _yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
-
+    existed = name.strip().lower() in cfg.projects
+    try:
+        slug = register(name, root, description)
+    except ProjectError as exc:
+        return f"REJECTED: {exc}"
     _reload_config()
 
     # First index right away, under the shared writer lock.
@@ -1131,14 +1142,14 @@ def register_project(
 
     after_sync(cfg, slug, stats.changed_paths, memory_store)
     try:
-        hooks_status = install_git_hooks(slug, root_path)
+        hooks_status = install_git_hooks(slug, cfg.projects[slug].root)
     except Exception as exc:  # never fail a registration over automation
         hooks_status = f"git hooks not installed: {exc}"
 
     return _dump({
         "registered": slug,
         "updated_existing": existed,
-        "root": str(root_path),
+        "root": str(cfg.projects[slug].root),
         "files_indexed": stats.files_indexed,
         "chunks": stats.chunks,
         "secrets_redacted": stats.secrets_redacted,
@@ -1150,41 +1161,69 @@ def register_project(
     })
 
 
+@_tool(title="Rename or move project",
+       annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_guard
+def rename_project(project: str, new_name: str | None = None, new_root: str | None = None) -> str:
+    """Rename a project, point it at a folder that moved, or both, keeping its
+    memories, index, claims and reserved ids.
+
+    Use this when the user renames a product or repo, or moves its folder.
+    Never register the folder again under a new name instead: that would start
+    an empty knowledge base next to the old one.
+
+    new_name: short lowercase slug. The old name keeps working as an alias, so
+      notes and open sessions that still use it reach the same project.
+    new_root: ABSOLUTE path of the folder's new location (it must exist; this
+      does not move files).
+    """
+    from .projects import ProjectError
+    from .projects import rename_project as _rename
+
+    try:
+        out = _rename(project, new_name, new_root)
+    except ProjectError as exc:
+        return f"REJECTED: {exc}"
+    _reload_config()
+    _start_sync(out["project"])  # git may have moved files along with the folder
+    return _dump(out)
+
+
 # --------------------------------------------------------------------- session
-@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(title="Save session handoff",
+       annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def save_session(
     project: str,
     summary: str,
-    next_steps: str | None = None,
-    files: list[str] | None = None,
+    next_steps: str | list[str] | None = None,
+    files: str | list[str] | None = None,
 ) -> str:
-    """Save a where-we-left-off handoff so the NEXT session can continue this
-    work without re-reading the whole project.
+    """Save a session handoff (where we left off, next steps) so the NEXT session can
+    continue without re-reading the project.
 
-    CALL THIS WHEN A WORK SESSION IS WRAPPING UP -- when the user says
-    goodbye/that's it for today, when a milestone lands mid-conversation, or
-    before context gets tight. Write it for a colleague with zero context:
-    what was being worked on, what state it is in, what was decided along the
-    way, what is unfinished.
+    CALL THIS WHEN WORK IS WRAPPING UP: the user says goodbye / that's it for
+    today, a milestone lands, or context is getting tight. Write it for a
+    colleague with zero context.
 
-    summary: what happened and current state (self-contained prose).
+    summary: what was worked on, its current state, what was decided, what is
+      unfinished (self-contained prose).
     next_steps: the concrete next actions, most important first.
-    files: repo-relative paths the next session should read first -- this is
-    what lets it open 3 files instead of 30.
+    files: repo-relative paths to read first -- 3 files instead of 30.
 
-    Each save replaces the previous session handoff for the project (the old
-    one stays in history as superseded). The next session gets this back
-    automatically at the top of get_briefing.
+    Replaces the project's previous handoff (kept in history as superseded). The
+    next session gets this at the top of get_briefing.
     """
     if err := _bad_project(project):
         return err
 
     parts = [summary.strip()]
     if next_steps:
-        parts.append("NEXT STEPS:\n" + next_steps.strip())
+        parts.append("NEXT STEPS:\n" + _text(next_steps).strip())
     if files:
-        parts.append("FILES TO READ FIRST:\n" + "\n".join(f"- {f}" for f in files))
+        names = files.replace(",", "\n").splitlines() if isinstance(files, str) else files
+        parts.append("FILES TO READ FIRST:\n" + "\n".join(
+            f"- {f.strip().removeprefix('- ')}" for f in names if f.strip()))
     content = "\n\n".join(parts)
 
     from datetime import UTC, datetime
@@ -1213,19 +1252,19 @@ def save_session(
 
 
 # -------------------------------------------------------------------- briefing
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Project briefing",
+       annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def get_briefing(project: str, budget: int = 5000) -> str:
-    """Compact project context -- CALL THIS ONCE AT SESSION START when beginning
-    work on a registered project (skip it if a "rememory briefing" block was
-    already injected into this session automatically).
+    """Get the project briefing (context, where we left off, recent decisions). CALL
+    ONCE AT SESSION START on a registered project; skip it if a "rememory
+    briefing" block is already in context.
 
-    Returns, within ~budget characters (default 5000, max 40000): the latest
-    handoff with its open tasks and files to read first, decisions added or
-    retired since that handoff, warnings (index behind the last commit,
-    memories that are suspect or probably replaced, files other agents have
-    claimed), key repo facts (migration head, next free decision number), the
-    10 newest active decisions as excerpts, and titles of verified recipes.
+    Within ~budget characters (default 5000, max 40000): the latest handoff with
+    its open tasks and files to read first, decisions added or retired since,
+    warnings (index behind the last commit, suspect or replaced memories, files
+    other agents claimed), key repo facts (migration head, next decision number),
+    the 10 newest active decisions as excerpts, titles of verified recipes.
     It is an index, not an archive: follow up with get_memory / search_memory.
     """
     if err := _bad_project(project):
@@ -1256,8 +1295,10 @@ def _briefing_text(project: str, budget: int) -> str:
         claims = localdb.list_claims(project)
     except Exception:
         claims = []
+    waiting = dream.status_line(project, searcher.client)
     return build_briefing(cfg, searcher.client, memory_store, project, max_chars=budget,
-                          review=review, facts=facts, claims=claims)
+                          review=review, facts=facts, claims=claims,
+                          notices=[waiting] if waiting else None)
 
 
 @app.prompt(name="kickoff", description="Load the project briefing and start work with full context")  # noqa: E501
@@ -1274,12 +1315,14 @@ def kickoff_prompt(project: str) -> str:
 
 
 # ---------------------------------------------------------------------- status
-@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(title="Memory system status",
+       annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def memory_system_status() -> str:
-    """Health and inventory: registered projects, points per collection, and
-    when each project was last indexed. Use when search results seem stale or
-    empty -- it distinguishes 'nothing indexed' from 'nothing matched'."""
+    """Check rememory's health and inventory: registered projects, how much is indexed
+    for each, and when it was last indexed. Use when search results seem stale or
+    empty -- it tells 'nothing indexed' from 'nothing matched'.
+    """
     from qdrant_client import models as qm
 
     out: dict[str, Any] = {"projects": {}}
@@ -1346,20 +1389,17 @@ def _sync_finish(project: str, job: dict) -> dict:
     return out
 
 
-@_tool(annotations=ToolAnnotations(idempotentHint=True, openWorldHint=False))
+@_tool(title="Sync index", annotations=ToolAnnotations(idempotentHint=True, openWorldHint=False))
 @_guard
 def sync_index(project: str) -> str:
-    """Incrementally re-index one project so search reflects the current files.
+    """Refresh / re-index one project so search reflects the current files, e.g. right
+    after writing files you want findable. search_code and search_docs already do
+    this for stale hits.
 
-    Call this when search results look stale -- e.g. you just wrote or edited
-    files and want them findable, or memory_system_status shows an old
-    last_indexed. Fast: unchanged files are skipped by content hash, chunks of
-    deleted files are purged. Typical run is under a second.
-
-    A large first index can take minutes. Rather than hold the connection open
-    and risk the client's request timeout, this returns after a short wait with
-    the sync still running in the background -- call it again for progress and
-    the final counts. It never starts a second sync for the same project.
+    Incremental: unchanged files are skipped, deleted files are purged. Returns
+    after a short wait even if a large index is still running in the background;
+    call it again for progress and the final counts. It never starts a second
+    sync for the same project.
     """
     if project not in cfg.projects:
         return f"REJECTED: unknown project {project!r}. Registered: {', '.join(cfg.projects)}"
@@ -1367,6 +1407,7 @@ def sync_index(project: str) -> str:
     if not proj.root.exists():
         return f"REJECTED: project root does not exist: {proj.root}"
 
+    earlier = _sync_job(project)
     job = _start_sync(project)
 
     # Wait briefly: the common case (a warm project with few changes) finishes
@@ -1385,9 +1426,20 @@ def sync_index(project: str) -> str:
                     "searches already work against whatever has been written "
                     "so far.",
         })
-    # Finished (just now, or earlier and uncollected) -- hand back the result.
     with _SYNC_LOCK:
-        return _dump(_sync_finish(project, job))
+        out = _sync_finish(project, job)
+    if job is earlier:
+        # Someone else's job (a search or a rename started it), which may have
+        # looked at the files before the caller's last edit. Its counts are
+        # worth reporting, but only a run started now can be called current.
+        job = _start_sync(project)
+        job["thread"].join(timeout=_SYNC_GRACE_SECONDS)
+        if job["thread"].is_alive():
+            return _dump({"project": project, "status": "running", "earlier_run": out,
+                          "note": "Picking up the latest edits in the background."})
+        with _SYNC_LOCK:
+            out = {**_sync_finish(project, job), "earlier_run": out}
+    return _dump(out)
 
 
 def _start_sync(project: str) -> dict:
@@ -1467,6 +1519,9 @@ def _start_sync(project: str) -> dict:
             _SYNC_JOBS[project] = job
             thread.start()
     return job
+
+
+dream.register(_tool, _guard, memory_store)
 
 
 def main() -> None:

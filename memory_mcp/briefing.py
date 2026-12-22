@@ -12,18 +12,28 @@ stand and where to look, and leave the detail to search_memory/get_memory.
 Priority order (each section only gets what the ones above it left over):
 
 1. Where you left off -- the latest session handoff (capped).
-2. Freshness warnings -- index behind the last commit, memories that a newer
-   memory probably replaced. A stale fact reads as authoritative, so the
-   warning outranks the facts themselves.
+2. What changed since then.
 3. The 10 most recent active decisions, each trimmed to a few sentences.
 4. One-line titles of other recent memories.
+5. Right now -- next free ids, index lag, file claims, memories that are
+   probably stale. A stale fact reads as authoritative, so this section has
+   its own share of the budget that the sections above cannot use.
+
+Why "Right now" comes last
+--------------------------
+Prompt caching matches an exact prefix. The same project state must give the
+same bytes, so nothing here counts minutes or days, and what changes between
+two sessions sits after everything that does not. LIVE_SHARE is set aside
+whether or not it is needed: otherwise a new claim would change how many
+decisions fit above it, and with them the prefix.
 
 Shared by the get_briefing MCP tool and the Claude Code SessionStart hook
-(scripts/claude_hook.py), so an agent gets the same block either way.
+(scripts/agent_hook.py), so an agent gets the same block either way.
 """
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -34,10 +44,13 @@ MAX_BUDGET = 40000
 TOP_DECISIONS = 10
 HANDOFF_SHARE = 0.34      # at most this much of the budget for the handoff
 CHANGES_SHARE = 0.12      # "changed since the last session"
-WARNINGS_SHARE = 0.12     # "check before trusting"
+LIVE_SHARE = 0.18         # "right now", always set aside
 TITLE_CHARS = 110
 DECISION_CHARS = 320      # per-decision excerpt
 OTHER_TITLES = 8
+
+# "<type> note is 41 days old" would be a different briefing every day.
+_DAYS_OLD_RE = re.compile(r"\bis \d+ days old\b")
 
 NO_WINDOW = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
 
@@ -121,9 +134,8 @@ def index_lag_warning(client, project: str, root) -> str | None:
         return None
     if c <= i:
         return None
-    mins = int((c - i).total_seconds() // 60)
-    return (f"Code index is behind the latest commit by ~{mins} min "
-            f"(a sync is triggered automatically; searches re-check the files they return).")
+    return ("Code index is behind the latest commit "
+            "(a sync is triggered automatically; searches re-check the files they return).")
 
 
 def excerpt_lines(text: str, limit: int) -> str:
@@ -155,13 +167,20 @@ def build_briefing(
     review: list[dict[str, Any]] | None = None,
     facts: dict[str, Any] | None = None,
     claims: list[dict[str, Any]] | None = None,
+    notices: list[str] | None = None,
 ) -> str:
+    """notices: one-line status strings for "Right now" (e.g. work waiting for
+    the user's review)."""
     max_chars = max(1500, min(int(max_chars), MAX_BUDGET))
-    now = datetime.now(UTC)
+    live_chars = int(max_chars * LIVE_SHARE)
+    body_chars = max_chars - live_chars
     proj = cfg.projects[project]
 
     everything = memory_store.list_memories(project=project, limit=400, full_content=True,
                                             include_superseded=True)
+    # Same second, same order: Qdrant does not promise one for ties.
+    everything = sorted(everything, key=lambda m: (m.get("created_at") or "", m["id"]),
+                        reverse=True)
     active = [m for m in everything if m.get("status") == "active"]
     sessions = [m for m in active if m["memory_type"] == "session"]
     decisions = [m for m in active if m["memory_type"] == "decision"]
@@ -172,23 +191,16 @@ def build_briefing(
     out: list[str] = [f"# {project}"]
     if proj.description:
         out.append(excerpt(proj.description, 300))
-    heads = ((facts or {}).get("alembic") or {}).get("heads") or []
-    if heads:
-        out.append("Alembic head: " + ", ".join(h["revision"] for h in heads)
-                   + (" (MULTIPLE HEADS -- merge first)" if len(heads) > 1 else ""))
-    for name, seq in list(((facts or {}).get("id_sequences") or {}).items())[:3]:
-        out.append(f"Next {name} number: {seq['next_free']} (take it with reserve_id, "
-                   f"never by hand)")
     out.append(f"Trimmed to ~{max_chars} chars -- get_memory(id) / search_memory for detail.")
 
     def used() -> int:
         return sum(len(s) + 1 for s in out)
 
-    def capped(lines: list[str], share: float) -> list[str]:
-        """Keep whole lines until the section's share of the budget is spent."""
+    def capped(lines: list[str], room: float) -> list[str]:
+        """Keep whole lines until the section's room is used up."""
         kept, size = [], 0
         for ln in lines:
-            if size + len(ln) + 1 > max_chars * share and kept:
+            if size + len(ln) + 1 > room and kept:
                 kept.append("- ...")
                 break
             kept.append(ln)
@@ -200,13 +212,11 @@ def build_briefing(
     if sessions:
         s = sessions[0]
         cutoff = s.get("created_at")
-        age = _age_days(cutoff, now)
         summary, steps, files = _split_handoff(s.get("content") or "")
         cap = int(max_chars * HANDOFF_SHARE)
         steps_txt = excerpt_lines(steps, int(cap * 0.40))
         files_txt = excerpt_lines(files, int(cap * 0.20))
-        out += ["", f"## Where you left off ({(cutoff or '')[:16]}"
-                + (f", {age}d ago" if age is not None else "") + ")",
+        out += ["", f"## Where you left off ({(cutoff or '')[:16]})",
                 excerpt(summary, max(300, cap - len(steps_txt) - len(files_txt)))]
         if steps_txt:
             out += ["### Open tasks", steps_txt]
@@ -223,38 +233,22 @@ def build_briefing(
                      for m in new_dec]
             lines += [f"- RETIRED: {excerpt(m['title'], TITLE_CHARS)} ({m['id'][:8]})"
                       for m in retired]
-            out += ["", "## Changed since the last session"] + capped(lines, CHANGES_SHARE)
+            out += ["", "## Changed since the last session"] + capped(
+                lines, max_chars * CHANGES_SHARE)
 
-    # 3. Trust warnings and who else is working.
-    warnings: list[str] = []
-    lag = index_lag_warning(client, project, proj.root)
-    if lag:
-        warnings.append(lag)
-    for r in (review or [])[:4]:
-        warnings.append(f"Possibly stale: {excerpt(r['title'], 80)} ({r['id'][:8]}) "
-                        f"-- {excerpt(r['reason'], 120)}")
-    if review and len(review) > 4:
-        warnings.append(f"...more: review_memories(project='{project}')")
-    for c in (claims or [])[:6]:
-        warnings.append(f"Claimed by {c['agent']}: {c['path']} ({c['minutes_left']} min left)"
-                        + (f" -- {c['note']}" if c.get("note") else ""))
-    if warnings:
-        out += ["", "## Check before trusting"] + capped([f"- {w}" for w in warnings],
-                                                         WARNINGS_SHARE)
-
-    # 4. Top decisions, newest first.
+    # 3. Top decisions, newest first.
     if decisions:
         out += ["", f"## Active decisions (newest {min(TOP_DECISIONS, len(decisions))} "
                     f"of {len(decisions)} -- binding unless a newer one says otherwise)"]
         shown = 0
         n = min(TOP_DECISIONS, len(decisions))
-        room = max_chars - used() - 700  # keep space for titles + rules
+        room = body_chars - used() - 700  # keep space for titles + rules
         per = max(0, min(DECISION_CHARS, room // max(n, 1) - TITLE_CHARS - 30))
         for m in decisions[:TOP_DECISIONS]:
             line = (f"- {excerpt(m['title'], TITLE_CHARS)} "
                     f"[{(m.get('created_at') or '')[:10]}, {m['id'][:8]}]"
                     + (f": {excerpt(m.get('content') or '', per)}" if per >= 60 else ""))
-            if used() + len(line) > max_chars - 450:
+            if used() + len(line) > body_chars - 450:
                 break
             out.append(line)
             shown += 1
@@ -262,14 +256,14 @@ def build_briefing(
             out.append(f"- ...{len(decisions) - shown} more: search_memory(query, "
                        f"project='{project}', memory_type='decision')")
 
-    # 5. Titles only: recipes first (agents keep reconstructing commands).
+    # 4. Titles only: recipes first (agents keep reconstructing commands).
     for label, items in (("Verified recipes", recipes), ("Other recent memories", others)):
-        if not items or used() > max_chars - 450:
+        if not items or used() > body_chars - 450:
             continue
         out += ["", f"## {label} (titles; get_memory for text)"]
         for m in items[:OTHER_TITLES]:
             line = f"- [{m['memory_type']}] {m['title']} ({m['id'][:8]})"
-            if used() + len(line) > max_chars - 350:
+            if used() + len(line) > body_chars - 350:
                 break
             out.append(line)
 
@@ -280,6 +274,32 @@ def build_briefing(
             "- claim_files before editing shared files; save_session before wrapping up."]
 
     text = "\n".join(out)
-    if len(text) > max_chars:  # hard guarantee, whatever the sections did
-        text = text[: max_chars - 40].rsplit("\n", 1)[0] + "\n... (briefing truncated to budget)"
-    return text
+    if len(text) > body_chars:  # hard guarantee, whatever the sections did
+        text = text[: body_chars - 40].rsplit("\n", 1)[0] + "\n... (briefing truncated to budget)"
+
+    # 5. Right now. Everything volatile, and nothing volatile above it.
+    live: list[str] = []
+    heads = ((facts or {}).get("alembic") or {}).get("heads") or []
+    if heads:
+        live.append("Alembic head: " + ", ".join(h["revision"] for h in heads)
+                    + (" (MULTIPLE HEADS -- merge first)" if len(heads) > 1 else ""))
+    for name, seq in list(((facts or {}).get("id_sequences") or {}).items())[:3]:
+        live.append(f"Next {name} number: {seq['next_free']} (take it with reserve_id, "
+                    f"never by hand)")
+    lag = index_lag_warning(client, project, proj.root)
+    if lag:
+        live.append(lag)
+    live += notices or []
+    for c in (claims or [])[:6]:
+        live.append(f"Claimed by {c['agent']}: {c['path']}"
+                    + (f" -- {excerpt(c['note'], 80)}" if c.get("note") else ""))
+    for r in (review or [])[:4]:
+        reason = _DAYS_OLD_RE.sub("is old and was never re-confirmed", r["reason"])
+        live.append(f"Possibly stale: {excerpt(r['title'], 80)} ({r['id'][:8]}) "
+                    f"-- {excerpt(reason, 120)}")
+    if review and len(review) > 4:
+        live.append(f"...more: review_memories(project='{project}')")
+    if live:
+        head = "\n\n## Right now (check before trusting the above)\n"
+        text += head + "\n".join(capped([f"- {x}" for x in live], live_chars - len(head) - 6))
+    return text[:max_chars]

@@ -298,6 +298,8 @@ async function loadProjects() {
         </div>
         <div class="item-actions">
           <button class="btn btn-sm" data-sync="${esc(p.name)}">Sync</button>
+          <button class="btn btn-sm btn-ghost" data-rename="${esc(p.name)}">Rename</button>
+          <button class="btn btn-sm btn-ghost" data-move="${esc(p.name)}">Move</button>
           <button class="btn btn-sm btn-ghost" data-reindex="${esc(p.name)}">Re-index</button>
           <button class="btn btn-sm btn-danger" data-remove="${esc(p.name)}">Remove</button>
         </div>
@@ -313,6 +315,19 @@ async function loadProjects() {
 
   box.querySelectorAll("[data-sync]").forEach((b) => b.addEventListener("click", async () => {
     await act("sync_project", [b.dataset.sync], `Syncing ${b.dataset.sync}…`);
+    loadProjects();
+  }));
+  box.querySelectorAll("[data-rename]").forEach((b) => b.addEventListener("click", async () => {
+    const name = prompt(`New name for "${b.dataset.rename}"\n\nIts memories and index come along, `
+      + `and the old name keeps working.`, b.dataset.rename);
+    if (!name || name === b.dataset.rename) return;
+    await act("rename_project", [b.dataset.rename, name, ""], "Renaming…");
+    loadProjects();
+  }));
+  box.querySelectorAll("[data-move]").forEach((b) => b.addEventListener("click", async () => {
+    const res = await api?.pick_folder();
+    if (!res?.ok || !res.path) return;
+    await act("rename_project", [b.dataset.move, "", res.path], "Pointing it at the new folder…");
     loadProjects();
   }));
   box.querySelectorAll("[data-reindex]").forEach((b) => b.addEventListener("click", async () => {

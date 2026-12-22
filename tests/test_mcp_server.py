@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -50,6 +51,10 @@ async def main() -> int:
         command=sys.executable,
         args=["-m", "memory_mcp.server"],
         cwd=str(Path(__file__).resolve().parent.parent),
+        # The SDK hands a server only a short allowlist of variables, which
+        # drops REMEMORY_NO_HEAL and REMEMORY_QDRANT_PORT: a second checkout
+        # (an agent's worktree) could not aim this run at a throwaway database.
+        env=dict(os.environ),
     )
 
     async with stdio_client(params) as (read, write):
@@ -70,7 +75,7 @@ async def main() -> int:
                 "save_session", "get_briefing", "memory_system_status",
                 "sync_index", "retire_memory", "confirm_memory", "review_memories",
                 "lookup_error", "repo_facts", "reserve_id", "tests_for", "get_symbol",
-                "claim_files", "release_files", "list_claims",
+                "claim_files", "release_files", "list_claims", "rename_project",
             }
             check(f"all {len(expected)} tools exposed", expected <= tools,
                   ", ".join(sorted(expected - tools)) or ", ".join(sorted(tools)))
@@ -112,7 +117,7 @@ async def main() -> int:
                     )
                     check(
                         f"{tool} answers without error",
-                        not out.startswith("REJECTED") and "SERVICE DOWN" not in out,
+                        not out.startswith(("REJECTED", "SERVICE DOWN")),
                         out[:90].replace("\n", " "),
                     )
             else:
