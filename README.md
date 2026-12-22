@@ -229,8 +229,10 @@ uv run scripts/connect.py
 
 Pick your client:
 
-- **Claude Code** — one CLI command (printed for you):
-  `claude mcp add --scope user rememory -- <uv> run --directory <repo> -m memory_mcp.server`
+- **Claude Code** — one CLI command (printed for you). It starts the server
+  with the Python in rememory's own `.venv`. Don't register it through
+  `uv run`: started without rememory's own settings, uv can rebuild that
+  environment on a different Python and break every running session.
 - **Claude Desktop** — paste the JSON into `claude_desktop_config.json`
   (Settings → Developer → Edit Config), then fully quit and reopen the app.
   Note: Claude Code and Claude Desktop keep **separate** MCP registries —

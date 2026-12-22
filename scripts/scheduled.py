@@ -165,6 +165,9 @@ def _take_worker(lock: Path) -> bool:
     import os
     import time
 
+    sys.path.insert(0, str(ROOT))
+    from indexer.lockfile import holder_is_dead
+
     for _ in range(2):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -173,9 +176,10 @@ def _take_worker(lock: Path) -> bool:
             return True
         except FileExistsError:
             try:
-                if time.time() - lock.stat().st_mtime < WORKER_STALE_SECONDS:
+                fresh = time.time() - lock.stat().st_mtime < WORKER_STALE_SECONDS
+                if fresh and not holder_is_dead(lock):
                     return False
-                lock.unlink()  # a crashed worker (no heartbeat for 5 min); take over
+                lock.unlink()  # its worker crashed; take over
             except OSError:
                 return False
     return False

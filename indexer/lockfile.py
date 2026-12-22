@@ -41,12 +41,12 @@ def heartbeat() -> None:
 LOCK_PATH = Path(__file__).resolve().parent.parent / "data" / ".index.lock"
 
 
-def _holder_is_dead() -> bool:
+def holder_is_dead(lock: Path) -> bool:
     """True only when the pid in the lock names no running process. Anything
     unclear (pid not written yet, not ours to query, reused) counts as alive
     and is left to the age check."""
     try:
-        pid = int(LOCK_PATH.read_text())
+        pid = int(lock.read_text())
     except (OSError, ValueError):
         return False
     if sys.platform != "win32":
@@ -88,7 +88,7 @@ def index_lock():
                 age = time.time() - LOCK_PATH.stat().st_mtime
             except OSError:  # vanished between exists-check and stat: retry once
                 age = STALE_SECONDS + 1
-            if age >= STALE_SECONDS or _holder_is_dead():
+            if age >= STALE_SECONDS or holder_is_dead(LOCK_PATH):
                 LOCK_PATH.unlink(missing_ok=True)
                 try:
                     fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)

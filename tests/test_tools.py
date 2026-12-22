@@ -198,6 +198,14 @@ def test_lock() -> None:
             lockfile.LOCK_PATH.write_text(str(os.getpid()))
             with lockfile.index_lock() as ok:
                 check("our own live pid is not stolen", not ok)
+
+            from scripts.scheduled import _take_worker
+
+            worker = Path(tmp) / ".sync-worker"
+            check("a sync worker takes its lock", _take_worker(worker))
+            check("a living worker keeps it", not _take_worker(worker))
+            worker.write_text(str(holder.pid))
+            check("a dead worker's lock is taken at once", _take_worker(worker))
         finally:
             lockfile.LOCK_PATH = real
 
