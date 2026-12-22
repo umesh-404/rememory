@@ -1,0 +1,12 @@
+{
+  "name": "rememory",
+  "description": "rememory: local, private development memory for Claude Code",
+  "owner": { "name": "umesh-404" },
+  "plugins": [
+    {
+      "name": "rememory",
+      "source": "./plugin",
+      "description": "Local, private development memory: MCP server, lifecycle hooks, skills and a memory curator"
+    }
+  ]
+}

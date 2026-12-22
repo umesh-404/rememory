@@ -1,0 +1,129 @@
+{
+  "description": "Briefing, recall, re-indexing and file claims; see scripts/agent_hook.py in the rememory folder",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook session-start; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook prompt; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook pre-edit; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook post-edit; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 10,
+            "async": true
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__(plugin_rememory_)?rememory__claim_files$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook claimed; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook tool-failure; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook pre-compact; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook subagent-start; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook release; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "set -- hook release; . \"${CLAUDE_PLUGIN_ROOT}/scripts/rememory\"",
+            "shell": "bash",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
