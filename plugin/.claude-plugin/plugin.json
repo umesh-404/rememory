@@ -1,0 +1,18 @@
+{
+  "name": "rememory",
+  "version": "0.5.0",
+  "description": "Local, private development memory: code and doc search, decisions, fixes and session handoffs that survive between sessions. Needs a rememory install on this machine.",
+  "author": { "name": "umesh-404" },
+  "homepage": "https://github.com/umesh-404/rememory",
+  "repository": "https://github.com/umesh-404/rememory",
+  "license": "MIT",
+  "keywords": ["memory", "code-search", "mcp", "local"],
+  "userConfig": {
+    "rememory_home": {
+      "type": "directory",
+      "title": "rememory folder",
+      "description": "The folder where you cloned rememory and ran setup. Leave it empty if you added this marketplace from that folder.",
+      "default": ""
+    }
+  }
+}

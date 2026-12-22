@@ -1,0 +1,2 @@
+scripts/rememory text eol=lf
+*.cmd text eol=crlf

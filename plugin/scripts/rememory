@@ -1,0 +1,60 @@
+#!/bin/sh
+# Finds the rememory install and starts it: `rememory server` (the MCP server on
+# macOS/Linux; Windows runs rememory.cmd beside this file) or `rememory hook <mode>`
+# (every OS; Claude Code runs hooks in Git Bash on Windows). hooks.json sources this
+# file instead of executing it: starting one more shell costs 100+ ms on Windows.
+#
+# The plugin itself holds no Python code. An install is a checkout with its own
+# .venv, config/ and data/, and a plugin installed from GitHub is COPIED to a cache
+# folder, so the checkout is either the configured folder or, when the marketplace
+# was added from the checkout itself, the folder above this plugin.
+# Never through `uv run`: it can rebuild and gut the venv (memory_mcp/clients.py).
+
+here=${CLAUDE_PLUGIN_ROOT:-${0%/*}/..}
+home=${REMEMORY_HOME:-$CLAUDE_PLUGIN_OPTION_REMEMORY_HOME}
+[ -n "$home" ] || home=$here/..
+
+fail() {
+    echo "rememory plugin: $1 (looked in: $home)" >&2
+    # Hooks other than session start stay silent: one message per session is enough.
+    [ "$mode" = session-start ] && printf '{"systemMessage": "rememory plugin: %s"}' "$1"
+    [ -n "$mode" ] && exit 0
+    exit 1
+}
+
+mode=
+[ "$1" = hook ] && mode=$2
+
+[ -f "$home/memory_mcp/server.py" ] ||
+    fail "rememory folder not found; set it with /plugin configure rememory@rememory, then restart Claude Code."
+
+if [ -f "$home/.venv/bin/python" ]; then
+    py=$home/.venv/bin/python
+elif [ -f "$home/.venv/Scripts/python.exe" ]; then
+    py=$home/.venv/Scripts/python.exe
+else
+    fail "the rememory folder has no Python environment yet; run its setup script, then restart Claude Code."
+fi
+
+if [ -z "$mode" ]; then
+    # Same uv locations as every other launcher, for anything rememory itself runs.
+    export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-$home/.uv-python}"
+    export UV_CACHE_DIR="${UV_CACHE_DIR:-$home/.uv-cache}"
+    # `-m` puts the current folder first on sys.path: start from the checkout, so a
+    # json.py or yaml.py in the user's project is never imported by the server.
+    cd "$home" && exec "$py" -m memory_mcp.server
+    exit 1
+fi
+
+# Windows: the base interpreter's pythonw.exe never opens a console and skips the
+# venv trampoline (see _windowless_python in memory_mcp/hooks.py).
+if [ "$py" = "$home/.venv/Scripts/python.exe" ]; then
+    while IFS='=' read -r key value; do
+        [ "${key% }" = home ] || continue
+        value=${value# }
+        base=${value%[[:cntrl:]]}/pythonw.exe  # the file may have CRLF endings
+        [ -f "$base" ] && py=$base
+        break
+    done < "$home/.venv/pyvenv.cfg"
+fi
+exec "$py" "$here/scripts/hook.py" "$home" "$mode"
