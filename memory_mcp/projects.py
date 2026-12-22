@@ -196,7 +196,7 @@ def _settle_files(name: str, aliases: list[str], data: Path) -> None:
                     conn.execute(f"UPDATE OR IGNORE \"{table}\" SET project=? WHERE project=?",
                                  (name, old))
                     conn.execute(f'DELETE FROM "{table}" WHERE project=?', (old,))
-    for folder in ("statcache", "testmap"):
+    for folder in ("statcache", "testmap", "review"):
         for old in aliases:
             for path in (data / folder).glob(f"{old}.*"):
                 target = path.with_name(name + path.name[len(old):])

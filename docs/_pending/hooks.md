@@ -5,10 +5,10 @@ rememory plugin; never both), rememory also helps without being called:
 
 * **Recall on each prompt.** Up to three stored memories that answer the message are added next to
   it, each once per session. It stays silent for "yes, push it", for prompts that name no subject,
-  and whenever it is not sure, which is most of the time. It needs both Ollama models in memory:
-  the first prompt after a pause only loads them (unless another model is loaded), and later ones
-  are served. Expect 1-2 s on prompts that are looked up. `REMEMORY_PROMPT_RECALL=0` in the
-  environment turns it off.
+  and whenever it is not sure, which is most of the time. It runs only while both Ollama models are
+  in memory, which is for about 10 minutes after any rememory search. Expect 1-2 s on prompts that
+  are looked up. `REMEMORY_PROMPT_RECALL=warm` in the environment lets a prompt load the models
+  (about 4 GB of GPU memory; never while another model is loaded), and `0` turns recall off.
 * **Known fixes.** When a shell command fails and a stored fix's `error_signature` is in the
   output, the fix is shown with the error.
 * **File claims are enforced.** An edit to a file claimed by another session or subagent is refused,
@@ -53,6 +53,7 @@ then delegating is the usual pattern. `session_seen` holds what a session was al
 expires after 14 days and is cleared after a compaction, which removes that text from the context.
 
 **Session start is bounded.** The staleness review walks git history and every memory's files; with
-~2,000 memories it takes 20+ s, near the client's 30 s limit, past which the whole briefing is
-discarded. The hook gives the review 8 s and otherwise leaves its warnings out; `review_memories`
-has them.
+~2,000 memories it takes 7 s, more on a busy machine, and past the client's 30 s limit the whole
+briefing is discarded. So the hook waits 2 s for a fresh review and otherwise shows the last
+finished one (`data/review/<project>.json`, minus memories confirmed or retired since), while a
+detached `agent_hook.py review <project>` updates it for the next session.

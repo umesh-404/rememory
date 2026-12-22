@@ -185,12 +185,19 @@ def test_prompt() -> None:
         finally:
             del os.environ["REMEMORY_PROMPT_RECALL"]
         with patched(recall, models_loaded=lambda cfg: (False, True)):
-            check("models cold: silent, loads them for next time",
-                  run("prompt", ask | {"session_id": "s4"}) == "" and len(spawned) == 1
-                  and spawned[0][-1] == "warm" and not calls)
-        with patched(recall, models_loaded=lambda cfg: (False, False)):
-            run("prompt", ask | {"session_id": "s4"})
-            check("another model in memory: left alone", len(spawned) == 1)
+            check("models cold: silent, and loads nothing unasked",
+                  run("prompt", ask | {"session_id": "s4"}) == "" and not spawned and not calls)
+        os.environ["REMEMORY_PROMPT_RECALL"] = "warm"
+        try:
+            with patched(recall, models_loaded=lambda cfg: (False, True)):
+                check("asked to: loads them for next time",
+                      run("prompt", ask | {"session_id": "s4"}) == "" and len(spawned) == 1
+                      and spawned[0][-1] == "warm" and not calls)
+            with patched(recall, models_loaded=lambda cfg: (False, False)):
+                run("prompt", ask | {"session_id": "s4"})
+                check("another model in memory: left alone", len(spawned) == 1)
+        finally:
+            del os.environ["REMEMORY_PROMPT_RECALL"]
 
 
 def fake_config():
@@ -362,9 +369,28 @@ def test_installer() -> None:
             del os.environ["CLAUDE_CONFIG_DIR"]
 
 
+def test_saved_review() -> None:
+    from types import SimpleNamespace as NS
+
+    now = {"a": {"status": "active"}, "b": {"status": "superseded"},
+           "c": {"status": "active", "verified_at": "2999-01-01"}}
+    store = NS(client=NS(retrieve=lambda _c, ids, with_payload: [
+        NS(id=i, payload=now[i]) for i in ids if i in now]))
+    with project():
+        check("nothing saved yet", agent_hook._saved_review(store, "my-app") is None)
+        agent_hook._save_review("my-app", [
+            {"id": i, "title": i, "reason": "r", "preview": "long"} for i in "abcd"])
+        kept = agent_hook._saved_review(store, "my-app")
+        check("retired, confirmed and deleted ones are left out",
+              kept == [{"id": "a", "title": "a", "reason": "r"}], str(kept))
+        agent_hook._review_file("my-app").write_text("{half")
+        check("a damaged file counts as none", agent_hook._saved_review(store, "my-app") is None)
+
+
 def main() -> int:
     for t in (test_claims, test_prompt_gate, test_prompt, test_recall, test_known_fixes,
-              test_compact_and_subagents, test_state, test_process, test_installer):
+              test_compact_and_subagents, test_state, test_process, test_installer,
+              test_saved_review):
         print(t.__name__)
         t()
     print(f"\n{'ALL OK' if not FAILURES else f'{len(FAILURES)} FAILED: {FAILURES}'}")

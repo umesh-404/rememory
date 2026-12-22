@@ -52,7 +52,8 @@ from pathlib import Path
 STARTED = time.monotonic()
 ROOT = Path(__file__).resolve().parent.parent
 BRIEFING_BUDGET = 4500
-REVIEW_SECONDS = 8
+REVIEW_SECONDS = 10       # with nothing saved to fall back on
+REVIEW_SECONDS_SAVED = 2
 PROMPT_SECONDS = 2.6  # the user is waiting: later than this, say nothing
 
 # Run under the BASE interpreter (no console window on Windows) but with the
@@ -175,31 +176,70 @@ def _emit(client: str, event: str, text: str) -> None:
 
 
 # ----------------------------------------------------------- session start
+def _review_file(name: str) -> Path:
+    return ROOT / "data" / "review" / f"{name}.json"
+
+
+def _save_review(name: str, found: list[dict]) -> None:
+    path = _review_file(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"at": time.time(), "found": [
+        {k: r[k] for k in ("id", "title", "reason")} for r in found[:40]]}), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _saved_review(store, name: str) -> list[dict] | None:
+    """The last finished review, minus what was dealt with since."""
+    from datetime import UTC, datetime
+
+    try:
+        saved = json.loads(_review_file(name).read_text(encoding="utf-8"))
+        at = datetime.fromtimestamp(saved["at"], UTC).isoformat()
+        now = {str(p.id): p.payload or {} for p in store.client.retrieve(
+            "memory", [r["id"] for r in saved["found"]],
+            with_payload=["status", "verified_at"])} if saved["found"] else {}
+    except Exception:
+        return None
+    return [r for r in saved["found"] if now.get(r["id"], {}).get("status") == "active"
+            and (now[r["id"]].get("verified_at") or "") < at]
+
+
+def review(client: str, data: dict) -> None:
+    """Started by session_start when the review took too long to wait for."""
+    from memory_mcp.memories import MemoryStore
+
+    cfg, name = _config(), sys.argv[2]
+    _save_review(name, MemoryStore(cfg).review(name, root=cfg.projects[name].root, limit=40))
+
+
 def session_start(client: str, data: dict) -> None:
     name, _root = _project_for(_cwd(data))
     if name is None:
         _emit(client, "SessionStart", "")
         return
     cfg = _config()
+    from memory_mcp import dream, localdb
     from memory_mcp import facts as _facts
-    from memory_mcp import localdb
     from memory_mcp.briefing import build_briefing
     from memory_mcp.memories import MemoryStore
 
     store = MemoryStore(cfg)
     proj = cfg.projects[name]
-    # The staleness review reads git history and every memory's files: 20+ s with
-    # ~2,000 memories, close to the client's timeout, which would discard the
-    # whole briefing. It gets a head start and a deadline.
-    review: list = []
+    # The staleness review reads git history and every memory's files: 7 s with
+    # ~2,000 memories, more on a busy machine, and past the client's timeout the
+    # whole briefing is lost. So a large project shows the last finished review
+    # and a detached process brings it up to date for the next session.
+    saved = _saved_review(store, name)
+    fresh: list[list[dict]] = []
 
     def run_review() -> None:
         with contextlib.suppress(Exception):
-            review.extend(store.review(name, root=proj.root, limit=10))
+            fresh.append(store.review(name, root=proj.root, limit=40))
 
     worker = threading.Thread(target=run_review, daemon=True)
     worker.start()
-    deadline = time.monotonic() + REVIEW_SECONDS
+    deadline = time.monotonic() + (REVIEW_SECONDS if saved is None else REVIEW_SECONDS_SAVED)
     facts: dict = {}
     try:
         facts.update(_facts.collect(proj, "alembic"))
@@ -212,8 +252,16 @@ def session_start(client: str, data: dict) -> None:
     except Exception:
         claims = []
     worker.join(max(0.0, deadline - time.monotonic()))
+    if fresh:
+        with contextlib.suppress(OSError):
+            _save_review(name, fresh[0])
+    else:
+        _spawn(str(Path(__file__).resolve()), "review", name)
+    found = (fresh[0] if fresh else saved or [])[:10]
+    waiting = dream.status_line(name, store.client)
     body = build_briefing(cfg, store.client, store, name, max_chars=BRIEFING_BUDGET,
-                          review=review, facts=facts, claims=claims)
+                          review=found, facts=facts, claims=claims,
+                          notices=[waiting] if waiting else None)
     source = data.get("source") or ""
     if source == "compact" and data.get("session_id"):
         localdb.forget_seen(data["session_id"])
@@ -279,7 +327,8 @@ def _typed(prompt: str) -> str:
 
 def prompt(client: str, data: dict) -> None:
     text = _typed(data.get("prompt") or "")
-    if not text or os.environ.get("REMEMORY_PROMPT_RECALL", "1").lower() in ("0", "off", "false"):
+    wanted = os.environ.get("REMEMORY_PROMPT_RECALL", "1").lower()
+    if not text or wanted in ("0", "off", "false"):
         return
     name, _root = _project_for(_cwd(data))
     if name is None:
@@ -289,7 +338,8 @@ def prompt(client: str, data: dict) -> None:
     cfg = _config()
     ready, may_load = recall.models_loaded(cfg)
     if not ready:
-        if may_load:
+        # ~4 GB of GPU memory because someone typed a prompt: only if asked to.
+        if may_load and wanted == "warm":
             _spawn(str(Path(__file__).resolve()), "warm")
         return
     left = PROMPT_SECONDS - (time.monotonic() - STARTED)
@@ -458,7 +508,7 @@ def warm(client: str, data: dict) -> None:
 MODES = {"session-start": session_start, "post-edit": post_edit, "prompt": prompt,
          "tool-failure": tool_failure, "pre-compact": pre_compact,
          "subagent-start": subagent_start, "pre-edit": pre_edit, "claimed": claimed,
-         "release": release, "warm": warm}
+         "release": release, "warm": warm, "review": review}
 
 
 def main() -> int:
