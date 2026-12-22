@@ -28,7 +28,7 @@ import json
 import os
 import shutil
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_NAME = "rememory"
@@ -83,7 +83,8 @@ def desktop_config_paths() -> list[Path]:
 def _launches_via_uv(entry: object) -> bool:
     if not isinstance(entry, dict):
         return False
-    name = Path(str(entry.get("command", ""))).name.lower()
+    # PureWindowsPath splits on both kinds of slash, whatever system this is.
+    name = PureWindowsPath(str(entry.get("command", ""))).name.lower()
     return name in ("uv", "uv.exe", "uvx", "uvx.exe")
 
 
