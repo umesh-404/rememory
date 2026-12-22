@@ -52,6 +52,7 @@ from mcp.types import ToolAnnotations  # noqa: E402
 
 from indexer.config import CONFIG_DIR as ROOT_CONFIG  # noqa: E402
 from indexer.config import load_config  # noqa: E402
+from indexer.discovery import duplicate_report  # noqa: E402
 
 from .memories import MemoryError, MemoryStore  # noqa: E402
 from .search import INTENT_POOL, Searcher, intent_types, prefer_types  # noqa: E402
@@ -83,6 +84,17 @@ searcher = Searcher(cfg)
 memory_store = MemoryStore(cfg)
 
 
+def _tool(**kwargs):
+    """app.tool, text only.
+
+    From a `-> str` signature FastMCP derives an output schema and sends every
+    result twice: as text, and as {"result": "<the same text>"}. Claude Code
+    shows the model the second copy, in which our JSON is a string with every
+    quote and newline escaped. Text only is what the tools mean to return.
+    """
+    return app.tool(structured_output=False, **kwargs)
+
+
 def _reload_config() -> None:
     """Hot-reload configuration after register_project edits projects.yaml.
 
@@ -99,7 +111,8 @@ def _reload_config() -> None:
 
 
 def _dump(data: Any) -> str:
-    return json.dumps(data, indent=1, ensure_ascii=False)
+    # Compact: the reader is a model, and indentation is billed as tokens.
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
 def _results(results) -> str:
@@ -254,7 +267,7 @@ def _fresh_search(collection: str, query: str, project: str, *, limit: int,
     return _results(results)
 
 
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def search_code(
     query: str,
@@ -293,7 +306,7 @@ def search_code(
     )
 
 
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def search_docs(
     query: str,
@@ -323,7 +336,7 @@ def search_docs(
     )
 
 
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def search_memory(
     query: str,
@@ -412,7 +425,7 @@ def _label_memories(results) -> None:
 
 
 # ---------------------------------------------------------------------- memory
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def store_memory(
     project: str,
@@ -509,7 +522,7 @@ def store_memory(
     return _dump(out)
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False, openWorldHint=False))  # noqa: E501
+@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=False, openWorldHint=False))  # noqa: E501
 @_guard
 def update_memory(
     memory_id: str,
@@ -557,7 +570,7 @@ def update_memory(
     return _dump({"superseded": memory_id, "new_id": m.id, "title": m.title})
 
 
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def get_memory(memory_id: str) -> str:
     """Fetch ONE memory's FULL content and metadata by id (full, or the 8-char short form).
@@ -575,7 +588,7 @@ def get_memory(memory_id: str) -> str:
     return _dump(payload)
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
 @_guard
 def delete_memory(memory_id: str) -> str:
     """Permanently delete ONE memory by exact id. Irreversible.
@@ -591,7 +604,7 @@ def delete_memory(memory_id: str) -> str:
     return _dump(result)
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def retire_memory(memory_id: str, reason: str, replaced_by: str | None = None) -> str:
     """Mark a memory as no longer true, WITHOUT writing a replacement.
@@ -610,7 +623,7 @@ def retire_memory(memory_id: str, reason: str, replaced_by: str | None = None) -
         return f"REJECTED: {exc}"
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
+@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
 @_guard
 def confirm_memory(memory_id: str) -> str:
     """Record that you checked a flagged memory against the current code/docs
@@ -625,7 +638,7 @@ def confirm_memory(memory_id: str) -> str:
         return f"REJECTED: {exc}"
 
 
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def review_memories(project: str, limit: int = 15, memory_id: str | None = None) -> str:
     """List active memories that are PROBABLY STALE, with the reason for each.
@@ -661,7 +674,7 @@ def review_memories(project: str, limit: int = 15, memory_id: str | None = None)
                   "next": "For each: update_memory, retire_memory, or confirm_memory."})
 
 
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def list_memories(
     project: str | None = None,
@@ -700,7 +713,7 @@ def list_memories(
 
 
 # ---------------------------------------------------------------- error fixes
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def lookup_error(error: str, project: str | None = None, limit: int = 5) -> str:
     """Has this error been seen and fixed before? CALL THIS FIRST when a
@@ -756,7 +769,7 @@ def lookup_error(error: str, project: str | None = None, limit: int = 5) -> str:
 
 
 # ------------------------------------------------------------------ repo facts
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def repo_facts(project: str, topic: str | None = None) -> str:
     """Facts agents get wrong when they guess, read live from the repo:
@@ -781,7 +794,7 @@ def repo_facts(project: str, topic: str | None = None) -> str:
     return _dump(out)
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def reserve_id(project: str, sequence: str, agent: str = "", note: str = "") -> str:
     """Atomically take the next free number in an ID sequence (e.g. the next
@@ -813,7 +826,7 @@ def reserve_id(project: str, sequence: str, agent: str = "", note: str = "") -> 
 
 
 # ---------------------------------------------------------------- test mapping
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def tests_for(project: str, path: str, start_line: int | None = None,
               end_line: int | None = None) -> str:
@@ -840,7 +853,7 @@ def tests_for(project: str, path: str, start_line: int | None = None,
 
 
 # ------------------------------------------------------------- symbol lookup
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def get_symbol(project: str, name: str, path: str | None = None,
                include_callers: bool = True, max_lines: int = 250) -> str:
@@ -918,7 +931,7 @@ def get_symbol(project: str, name: str, path: str | None = None,
 
 
 # ------------------------------------------------------------------ file claims
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def claim_files(project: str, agent: str, paths: list[str], note: str = "",
                 ttl_minutes: int = 120, force: bool = False) -> str:
@@ -942,7 +955,7 @@ def claim_files(project: str, agent: str, paths: list[str], note: str = "",
     return _dump(res)
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
+@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
 @_guard
 def release_files(project: str, agent: str, paths: list[str] | None = None) -> str:
     """Release your file claims when the edit is done (all of yours if paths
@@ -954,7 +967,7 @@ def release_files(project: str, agent: str, paths: list[str] | None = None) -> s
     return _dump({"released": localdb.release(project, agent.strip(), paths)})
 
 
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def list_claims(project: str, paths: list[str] | None = None) -> str:
     """Who is editing what right now. Pass paths to ask about specific files
@@ -968,7 +981,7 @@ def list_claims(project: str, paths: list[str] | None = None) -> str:
 
 
 # ---------------------------------------------------------------- registration
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def find_project(path: str) -> str:
     """Which knowledge base belongs to this directory? CALL THIS AT SESSION
@@ -1007,7 +1020,7 @@ def find_project(path: str) -> str:
 
 
 
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
+@_tool(annotations=ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=False))  # noqa: E501
 @_guard
 def register_project(
     name: str,
@@ -1138,7 +1151,7 @@ def register_project(
 
 
 # --------------------------------------------------------------------- session
-@app.tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def save_session(
     project: str,
@@ -1200,7 +1213,7 @@ def save_session(
 
 
 # -------------------------------------------------------------------- briefing
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def get_briefing(project: str, budget: int = 5000) -> str:
     """Compact project context -- CALL THIS ONCE AT SESSION START when beginning
@@ -1261,7 +1274,7 @@ def kickoff_prompt(project: str) -> str:
 
 
 # ---------------------------------------------------------------------- status
-@app.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
 @_guard
 def memory_system_status() -> str:
     """Health and inventory: registered projects, points per collection, and
@@ -1300,6 +1313,8 @@ def memory_system_status() -> str:
             for p in points:
                 newest = max(newest, (p.payload or {}).get("indexed_at", ""))
         stats["last_indexed"] = newest or None
+        if copies := duplicate_report(name):
+            stats["duplicate_files"] = copies
         out["projects"][name] = stats
     out["model"] = cfg.embedding.name
     out["reindex_hint"] = "call sync_index to refresh the index for a project"
@@ -1331,7 +1346,7 @@ def _sync_finish(project: str, job: dict) -> dict:
     return out
 
 
-@app.tool(annotations=ToolAnnotations(idempotentHint=True, openWorldHint=False))
+@_tool(annotations=ToolAnnotations(idempotentHint=True, openWorldHint=False))
 @_guard
 def sync_index(project: str) -> str:
     """Incrementally re-index one project so search reflects the current files.

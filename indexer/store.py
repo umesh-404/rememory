@@ -25,6 +25,7 @@ from qdrant_client import QdrantClient, models
 
 from .chunkers import Chunk
 from .config import Config
+from .lockfile import heartbeat
 
 # Fixed namespace: ids must be identical across runs and machines. Generated
 # once and hardcoded on purpose -- never regenerate it, or every existing point
@@ -81,6 +82,21 @@ class Store:
                 )
             ),
         )
+
+    def delete_files(self, collection: str, project: str, rel_paths: list[str]) -> None:
+        """delete_file for many files, in one request per batch. A folder newly
+        excluded from the index can mean thousands of files at once."""
+        for i in range(0, len(rel_paths), 256):
+            self.client.delete(
+                collection_name=collection,
+                wait=True,
+                points_selector=models.FilterSelector(filter=models.Filter(must=[
+                    models.FieldCondition(key="project", match=models.MatchValue(value=project)),
+                    models.FieldCondition(key="source_path",
+                                          match=models.MatchAny(any=rel_paths[i:i + 256])),
+                ])),
+            )
+            heartbeat()
 
     def delete_project(self, collection: str, project: str) -> None:
         """Wipe one project from one collection. Never used on `memory`."""

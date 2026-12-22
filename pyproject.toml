@@ -16,7 +16,7 @@ dependencies = [
     "tree-sitter>=0.23",            # incremental parsers -> real symbol boundaries
     "tree-sitter-language-pack>=0.9",  # prebuilt grammars, no C compiler needed
     "rich>=13.0",                   # progress bars and readable tables in the CLI
-    "mcp>=1.2",
+    "mcp>=1.28,<2",                 # v2 renames FastMCP; migrating is a deliberate job
 ]
 
 [project.optional-dependencies]

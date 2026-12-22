@@ -26,6 +26,7 @@ messages when actually used.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -342,7 +343,12 @@ def ensure_services() -> None:
     `if _qdrant_up(): return`, so on the common day where the database was
     fine but Ollama was not (a reboot where Ollama did not auto-start), the
     heal returned before Ollama was even looked at, and nothing was logged.
+
+    REMEMORY_NO_HEAL=1 turns it off: a second checkout (an agent's worktree)
+    must never recreate the database container against its own empty data/.
     """
+    if os.environ.get("REMEMORY_NO_HEAL") == "1":
+        return
     pin_venv_to_minor_link()
     try:  # a client launching us via `uv run` would gut the venv next time
         from .clients import heal_client_configs

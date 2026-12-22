@@ -43,6 +43,19 @@ discovery:
     - .uv-cache
     - .uv-python
 
+  # A second checkout inside the project (git worktree, clone) is a copy of
+  # code that is already indexed. Submodules are kept: they are part of the
+  # project. Only applies when the project root is itself a git repository, so
+  # a plain folder holding several repositories still indexes all of them.
+  skip_nested_checkouts: true
+
+  # Agent tool folders: only these subfolders hold project knowledge. The rest
+  # is scratch -- worktrees, run output, checkpoints, copies of the repo --
+  # and without this it once made up 76% of a project's index, with a copy
+  # outranking the real file.
+  scoped_dirs:
+    .claude: [skills, rules, agents, commands, hooks]
+
   # Lock files: enormous, machine-generated, and semantically empty. Indexing
   # one would flood results with dependency noise for zero insight.
   ignore_files:

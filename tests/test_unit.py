@@ -173,6 +173,77 @@ def test_nested_gitignore() -> None:
     check("unignored files survive", {"keep.py", "pkg/real.py"} <= got)
 
 
+def test_copies_are_not_indexed() -> None:
+    """Nested checkouts and agent scratch are copies of the project; submodules
+    and the knowledge folders under .claude are not."""
+    import tempfile
+    from pathlib import Path
+
+    from indexer.config import DiscoveryConfig, Project
+    from indexer.discovery import Discovery, _is_other_checkout
+
+    class _Cfg:
+        discovery = DiscoveryConfig(
+            ignore_dirs=frozenset({".git"}), ignore_files=frozenset(),
+            ignore_extensions=frozenset(), ignore_suffixes=(), max_file_bytes=2_000_000,
+            respect_gitignore=True, binary_probe_bytes=8192,
+            scoped_dirs={".claude": frozenset({"skills"})},
+        )
+        languages = {".py": {"chunker": "code", "ts": "python", "language": "python"}}
+        doc_classification: list = []
+
+    def put(path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x = 1\n" * 20, encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for rel in ("app.py", "clone/a.py", "wt/a.py", "sub/a.py", ".claude/lanes/x/app.py",
+                    ".claude/loose.py", ".claude/skills/s/tool.py", "pkg/.claude/runs/a.py"):
+            put(root / rel)
+        (root / "clone" / ".git").mkdir()
+        (root / "wt" / ".git").write_text("gitdir: C:\\r\\.git\\worktrees\\wt\n", encoding="utf-8")
+        (root / "sub" / ".git").write_text("gitdir: ../.git/modules/sub\n", encoding="utf-8")
+
+        def walk() -> set[str]:
+            d = Discovery(_Cfg(), Project(name="t-copies", root=root))
+            d._save_stat_cache = lambda: None
+            return {f.rel_path for f in d.walk()}
+
+        loose = walk()  # the root is a plain folder: its repositories ARE the content
+        (root / ".git").mkdir()
+        got = walk()
+        d = Discovery(_Cfg(), Project(name="t-copies", root=root))
+        one = d.classify(root / ".claude" / "lanes" / "x" / "app.py")
+        worktree = _is_other_checkout(str(root / "wt"))
+
+    check("clone and worktree skipped, submodule kept",
+          got == {"app.py", "sub/a.py", ".claude/skills/s/tool.py"}, str(sorted(got)))
+    check("a folder of repositories still indexes them", {"clone/a.py", "wt/a.py"} <= loose)
+    check("classify agrees with the walk", one is None and worktree)
+
+
+def test_duplicate_report() -> None:
+    import json
+    from pathlib import Path
+
+    from indexer.discovery import duplicate_report
+
+    name = "t-duplicate-report"
+    cache = Path(__file__).resolve().parent.parent / "data" / "statcache" / f"{name}.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        files = {f"src/{i}.py": [0, 1, str(i)] for i in range(200)}
+        cache.write_text(json.dumps({"root": "x", "files": files}), encoding="utf-8")
+        check("no copies, no warning", duplicate_report(name) is None)
+        files |= {f"runs/old/src/{i}.py": [0, 1, str(i)] for i in range(150)}
+        cache.write_text(json.dumps({"root": "x", "files": files}), encoding="utf-8")
+        text = duplicate_report(name) or ""
+        check("copies reported with their folder", "150 of 350" in text and "runs/old" in text, text)
+    finally:
+        cache.unlink(missing_ok=True)
+
+
 def main() -> int:
     print("unit tests (no services required)\n")
     test_redaction()
@@ -180,6 +251,8 @@ def main() -> int:
     test_docs_chunker()
     test_sparse_determinism()
     test_nested_gitignore()
+    test_copies_are_not_indexed()
+    test_duplicate_report()
     print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'All checks passed.'}\n")
     return 1 if failures else 0
 

@@ -148,10 +148,10 @@ class Pipeline:
                 on_disk_by_coll["docs" if f.chunker == "docs" else "code"].add(f.rel_path)
             hash_on_disk = {f.content_hash for f in files}
             for coll in ("code", "docs"):
-                for stale_path, stale_hash in existing[coll].items():
-                    if stale_path in on_disk_by_coll[coll]:
-                        continue
-                    store.delete_file(coll, project.name, stale_path)
+                gone = [p for p in existing[coll] if p not in on_disk_by_coll[coll]]
+                store.delete_files(coll, project.name, gone)
+                for stale_path in gone:
+                    stale_hash = existing[coll][stale_path]
                     stats.files_deleted += 1
                     stats.changed_paths.append(stale_path)
                     # Rename = same content, new path. Counted separately only

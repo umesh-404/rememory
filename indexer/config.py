@@ -68,6 +68,9 @@ class DiscoveryConfig:
     max_file_bytes: int
     respect_gitignore: bool
     binary_probe_bytes: int
+    skip_nested_checkouts: bool = True
+    # {folder name: subfolders of it worth indexing}; everything else in it is skipped
+    scoped_dirs: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,8 @@ def load_config() -> Config:
         max_file_bytes=d["max_file_bytes"],
         respect_gitignore=d["respect_gitignore"],
         binary_probe_bytes=d["binary_probe_bytes"],
+        skip_nested_checkouts=d.get("skip_nested_checkouts", True),
+        scoped_dirs={k: frozenset(v or ()) for k, v in (d.get("scoped_dirs") or {}).items()},
     )
 
     c = idx["chunking"]

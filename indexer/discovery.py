@@ -49,6 +49,9 @@ class Discovery:
         self.skips: Counter[str] = Counter()
         self._ignore_dirs = set(config.discovery.ignore_dirs) | set(project.extra_ignore_dirs)
         self._respect_gitignore = config.discovery.respect_gitignore
+        self._scoped_dirs = config.discovery.scoped_dirs
+        self._skip_checkouts = (config.discovery.skip_nested_checkouts
+                                and (project.root / ".git").exists())
         # Lazily-loaded .gitignore specs, keyed by the POSIX directory path
         # relative to the project root ("" = root). NESTED .gitignore files
         # are honoured with git's own precedence: a deeper file's verdict
@@ -128,6 +131,13 @@ class Discovery:
                 # descends into junctions -- which can point anywhere.
                 dirnames[:] = [d for d in dirnames
                                if not _is_link_dir(os.path.join(dirpath, d))]
+                here = os.path.basename(dirpath)
+                if here in self._scoped_dirs and Path(dirpath) != self.project.root:
+                    dirnames[:] = [d for d in dirnames if d in self._scoped_dirs[here]]
+                    filenames = []
+                if self._skip_checkouts:
+                    dirnames[:] = [d for d in dirnames
+                                   if not _is_other_checkout(os.path.join(dirpath, d))]
                 if self._respect_gitignore and dirnames:
                     # Prune gitignored directories too: correctness aside, a
                     # per-file check would still stat every file inside an
@@ -206,6 +216,18 @@ class Discovery:
         if self._ignore_dirs.intersection(rel.parts[:-1]):
             skip("in ignored directory")
             return None
+
+        # Same two rules the walk prunes by, for --explain.
+        for i, part in enumerate(rel.parts[:-1]):
+            if part in self._scoped_dirs and (
+                    i + 2 >= len(rel.parts) or rel.parts[i + 1] not in self._scoped_dirs[part]):
+                skip(f"agent scratch (only {part}/<{'|'.join(sorted(self._scoped_dirs[part]))}>)")
+                return None
+        if explain and self._skip_checkouts:
+            for i in range(1, len(rel.parts)):
+                if _is_other_checkout(str(self.project.root.joinpath(*rel.parts[:i]))):
+                    skip("inside another git checkout")
+                    return None
 
         name = path.name.lower()
         if name in self.cfg.discovery.ignore_files:
@@ -343,6 +365,54 @@ def git_commit(root: Path) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def _is_other_checkout(path: str) -> bool:
+    """A clone or a linked worktree -- not a submodule.
+
+    All three hold a `.git`. A clone's is a folder; the other two have a file
+    pointing into the owning repository: `.../worktrees/x` or `.../modules/x`.
+    """
+    git = os.path.join(path, ".git")
+    if os.path.isdir(git):
+        return True
+    try:
+        with open(git, encoding="utf-8", errors="replace") as fh:
+            return "/worktrees/" in fh.read(4096).replace("\\", "/")
+    except OSError:
+        return False
+
+
+def duplicate_report(project: str, *, share: float = 0.25, min_files: int = 200) -> str | None:
+    """One line when much of a project's index is copies of its own files.
+
+    Reads the stat cache the last sync left behind (path -> content hash), so
+    it costs nothing. Copies split the ranking between identical chunks, and
+    the wrong one can win.
+    """
+    import json
+
+    cache = (Path(__file__).resolve().parent.parent / "data" / "statcache" / f"{project}.json")
+    try:
+        files = json.loads(cache.read_text(encoding="utf-8"))["files"]
+    except (OSError, ValueError, KeyError):
+        return None
+    if len(files) < min_files:
+        return None
+    seen: set[str] = set()
+    where: Counter[str] = Counter()
+    # Shortest path first: the original usually sits higher than its copies.
+    for rel in sorted(files, key=lambda r: (r.count("/"), r)):
+        digest = files[rel][2]
+        if digest in seen:
+            where["/".join(rel.split("/")[:-1][:3]) or "."] += 1
+        seen.add(digest)
+    copies = sum(where.values())
+    if copies < share * len(files):
+        return None
+    top = ", ".join(f"{d} ({n})" for d, n in where.most_common(3))
+    return (f"{copies} of {len(files)} indexed files are exact copies of another, mostly in "
+            f"{top}. Add such folders to extra_ignore_dirs in config/projects.yaml.")
 
 
 def _is_link_dir(path: str) -> bool:

@@ -57,7 +57,12 @@ async def main() -> int:
             await session.initialize()
 
             # ---- tool discovery -------------------------------------------
-            tools = {t.name for t in (await session.list_tools()).tools}
+            listed = (await session.list_tools()).tools
+            tools = {t.name for t in listed}
+            # An output schema makes the SDK send each result twice, and Claude
+            # Code shows the model the copy that is JSON escaped inside JSON.
+            check("no tool sends its result twice",
+                  not [t.name for t in listed if t.outputSchema])
             expected = {
                 "search_code", "search_docs", "search_memory",
                 "store_memory", "update_memory", "get_memory", "delete_memory",
