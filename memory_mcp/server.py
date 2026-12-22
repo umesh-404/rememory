@@ -55,6 +55,7 @@ from indexer.config import CONFIG_DIR as ROOT_CONFIG  # noqa: E402
 from indexer.config import load_config  # noqa: E402
 from indexer.discovery import duplicate_report  # noqa: E402
 
+from .automemory import add_notes  # noqa: E402
 from .briefing import excerpt_lines  # noqa: E402
 from .memories import MemoryError, MemoryStore  # noqa: E402
 from .search import INTENT_POOL, Searcher, intent_types, prefer_types  # noqa: E402
@@ -155,7 +156,7 @@ WEAK_RERANK = 0.3        # the reranker says it does not answer the query
 _REST = {
     "code": "get_symbol returns a whole symbol, or read the file at `location`",
     "docs": "read the file at `location`",
-    "memory": "get_memory(id) returns the whole memory",
+    "memory": "get_memory(id), or the file at `location`, has the whole text",
 }
 
 
@@ -451,6 +452,7 @@ def search_memory(
         results = searcher.search("memory", query, project=project,
                                   limit=limit, filters=filters)
     _label_memories(results)
+    results = add_notes(searcher, results, query, project, limit, memory_type)
     return _results(results, "memory", detail)
 
 

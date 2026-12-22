@@ -38,6 +38,8 @@ jobs:
         run: uv run tests/test_features.py
       - name: MCP tool surface tests (service-free)
         run: uv run tests/test_tools.py
+      - name: Claude Code notes and briefing tests (service-free)
+        run: uv run tests/test_automemory.py
       - name: Plugin packaging tests (service-free)
         run: uv run tests/test_plugin.py
       - name: Project rename/move tests (service-free)

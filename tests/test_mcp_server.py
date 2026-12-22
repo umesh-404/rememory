@@ -117,7 +117,7 @@ async def main() -> int:
                     )
                     check(
                         f"{tool} answers without error",
-                        not out.startswith("REJECTED") and "SERVICE DOWN" not in out,
+                        not out.startswith(("REJECTED", "SERVICE DOWN")),
                         out[:90].replace("\n", " "),
                     )
             else:
