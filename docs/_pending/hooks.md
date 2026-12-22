@@ -54,6 +54,5 @@ expires after 14 days and is cleared after a compaction, which removes that text
 
 **Session start is bounded.** The staleness review walks git history and every memory's files; with
 ~2,000 memories it takes 7 s, more on a busy machine, and past the client's 30 s limit the whole
-briefing is discarded. So the hook waits 2 s for a fresh review and otherwise shows the last
-finished one (`data/review/<project>.json`, minus memories confirmed or retired since), while a
-detached `agent_hook.py review <project>` updates it for the next session.
+briefing is discarded. So where a review takes over a second, the hook shows the last finished
+one (`data/review/<project>.json`, minus memories confirmed or retired since), while a detached `agent_hook.py review <project>` updates it for the next session.

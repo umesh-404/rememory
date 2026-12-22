@@ -52,8 +52,8 @@ from pathlib import Path
 STARTED = time.monotonic()
 ROOT = Path(__file__).resolve().parent.parent
 BRIEFING_BUDGET = 4500
-REVIEW_SECONDS = 10       # with nothing saved to fall back on
-REVIEW_SECONDS_SAVED = 2
+REVIEW_SECONDS = 10   # with no saved review to fall back on
+QUICK_REVIEW = 1.0    # a project whose review takes longer shows the saved one
 PROMPT_SECONDS = 2.6  # the user is waiting: later than this, say nothing
 
 # Run under the BASE interpreter (no console window on Windows) but with the
@@ -180,21 +180,24 @@ def _review_file(name: str) -> Path:
     return ROOT / "data" / "review" / f"{name}.json"
 
 
-def _save_review(name: str, found: list[dict]) -> None:
+def _save_review(name: str, found: list[dict], took: float) -> None:
     path = _review_file(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"at": time.time(), "found": [
+    tmp.write_text(json.dumps({"at": time.time(), "took": took, "found": [
         {k: r[k] for k in ("id", "title", "reason")} for r in found[:40]]}), encoding="utf-8")
     os.replace(tmp, path)
 
 
 def _saved_review(store, name: str) -> list[dict] | None:
-    """The last finished review, minus what was dealt with since."""
+    """The last finished review, minus what was dealt with since. None if there
+    is none, or if a new one is quick."""
     from datetime import UTC, datetime
 
     try:
         saved = json.loads(_review_file(name).read_text(encoding="utf-8"))
+        if saved["took"] < QUICK_REVIEW:
+            return None
         at = datetime.fromtimestamp(saved["at"], UTC).isoformat()
         now = {str(p.id): p.payload or {} for p in store.client.retrieve(
             "memory", [r["id"] for r in saved["found"]],
@@ -209,8 +212,9 @@ def review(client: str, data: dict) -> None:
     """Started by session_start when the review took too long to wait for."""
     from memory_mcp.memories import MemoryStore
 
-    cfg, name = _config(), sys.argv[2]
-    _save_review(name, MemoryStore(cfg).review(name, root=cfg.projects[name].root, limit=40))
+    cfg, name, started = _config(), sys.argv[2], time.monotonic()
+    found = MemoryStore(cfg).review(name, root=cfg.projects[name].root, limit=40)
+    _save_review(name, found, time.monotonic() - started)
 
 
 def session_start(client: str, data: dict) -> None:
@@ -229,17 +233,21 @@ def session_start(client: str, data: dict) -> None:
     # The staleness review reads git history and every memory's files: 7 s with
     # ~2,000 memories, more on a busy machine, and past the client's timeout the
     # whole briefing is lost. So a large project shows the last finished review
-    # and a detached process brings it up to date for the next session.
-    saved = _saved_review(store, name)
+    # and a detached process brings it up to date for the next session. (Not a
+    # thread: it would slow down everything else done here.)
+    found = _saved_review(store, name)
     fresh: list[list[dict]] = []
 
     def run_review() -> None:
+        started = time.monotonic()
         with contextlib.suppress(Exception):
             fresh.append(store.review(name, root=proj.root, limit=40))
+            _save_review(name, fresh[0], time.monotonic() - started)
 
     worker = threading.Thread(target=run_review, daemon=True)
-    worker.start()
-    deadline = time.monotonic() + (REVIEW_SECONDS if saved is None else REVIEW_SECONDS_SAVED)
+    if found is None:
+        worker.start()
+    deadline = time.monotonic() + REVIEW_SECONDS
     facts: dict = {}
     try:
         facts.update(_facts.collect(proj, "alembic"))
@@ -251,13 +259,11 @@ def session_start(client: str, data: dict) -> None:
         claims = localdb.list_claims(name)
     except Exception:
         claims = []
-    worker.join(max(0.0, deadline - time.monotonic()))
-    if fresh:
-        with contextlib.suppress(OSError):
-            _save_review(name, fresh[0])
-    else:
+    if found is None:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    if not fresh:
         _spawn(str(Path(__file__).resolve()), "review", name)
-    found = (fresh[0] if fresh else saved or [])[:10]
+    found = (fresh[0] if fresh else found or [])[:10]
     waiting = dream.status_line(name, store.client)
     body = build_briefing(cfg, store.client, store, name, max_chars=BRIEFING_BUDGET,
                           review=found, facts=facts, claims=claims,

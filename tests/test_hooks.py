@@ -379,10 +379,12 @@ def test_saved_review() -> None:
     with project():
         check("nothing saved yet", agent_hook._saved_review(store, "my-app") is None)
         agent_hook._save_review("my-app", [
-            {"id": i, "title": i, "reason": "r", "preview": "long"} for i in "abcd"])
+            {"id": i, "title": i, "reason": "r", "preview": "long"} for i in "abcd"], 7.0)
         kept = agent_hook._saved_review(store, "my-app")
         check("retired, confirmed and deleted ones are left out",
               kept == [{"id": "a", "title": "a", "reason": "r"}], str(kept))
+        agent_hook._save_review("my-app", [], 0.2)
+        check("a quick review is done anew", agent_hook._saved_review(store, "my-app") is None)
         agent_hook._review_file("my-app").write_text("{half")
         check("a damaged file counts as none", agent_hook._saved_review(store, "my-app") is None)
 
