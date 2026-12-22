@@ -14,7 +14,8 @@ uv run scripts/eval_replay.py cost                 # what each tool's results co
 ```
 
 `run --config "wide:candidates=30"` tries a setting without editing anything,
-and `--all` uses every labelled query. The test set stays in `data/eval/`, which
+and `--all` uses every labelled query. A default run takes one to four minutes,
+nearly all of it reranking. The test set stays in `data/eval/`, which
 is gitignored: it contains your real queries and file paths.
 
 ## ARCHITECTURE
@@ -54,6 +55,10 @@ change the first hit, only slightly what makes the top five, and that gain leans
 on inside labels it helped to create. Natural-language code search has only 17
 labelled queries here: too few to choose an embedding model for code on.
 
+Two settings were tried on 98 of those queries. Reranking 20 candidates instead of
+10 took 2.7 s longer with no clear gain. Asking for 6 results instead of 10 halved
+the tokens (15.3k to 7.5k), left the first five alone, and cost 3 points of R@10.
+
 The latencies are from a busy machine. Almost all of the reranker's share was
 per-request overhead inside Ollama (its `load_duration`, 0.2-0.6 s with the model
 already in memory) rather than scoring (0.03-0.12 s).
@@ -61,4 +66,5 @@ already in memory) rather than scoring (0.03-0.12 s).
 The `cost` report counts a result once when written to the prompt cache (1.25x)
 and 0.1x for every later turn that re-reads it, until compaction. Tokens are
 estimated at 2.1 characters each, measured from how much the context grew after
-search results that arrived alone.
+search results that arrived alone (in the older, indented format; compact output
+may run slightly higher).
