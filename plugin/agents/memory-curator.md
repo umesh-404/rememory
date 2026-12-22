@@ -21,8 +21,8 @@ For a review, give each memory one verdict:
 - **unsure**: say what would settle it
 
 For consolidation groups, use `propose_memory_change` when a change leaves the store smaller or truer
-without losing a fact, a reason or a searchable identifier. Otherwise say why the group should stay
-as it is. Check `list_proposals` first so that nothing is queued twice.
+without losing a fact, a reason or a searchable identifier. Otherwise propose "keep" and say why the
+group should stay as it is. Pass the group's `group` value each time, so it is not offered again. Check `list_proposals` first so that nothing is queued twice.
 
 You cannot change memory yourself. That is deliberate: the user approves changes in the main
 conversation.

@@ -17,7 +17,8 @@ true now from the code, the docs and the dates; merging them into a compromise l
 
 A proposal (`propose_memory_change`) is worth queueing when it leaves the store smaller or truer
 without losing a fact, a reason or an identifier someone may search for. State the evidence, because
-the user judges from that. Many groups can go to the `rememory:memory-curator` agent, which can
+the user judges from that. Pass the group's `group` value with every proposal, and record a group that
+is fine as it is with action "keep": judged groups are not offered again. Many groups can go to the `rememory:memory-curator` agent, which can
 propose but not apply. `list_proposals` shows what is already waiting, so that nothing is queued twice.
 
 Then show the user the open proposals: what changes, what disappears, and why. Call `apply_proposal`

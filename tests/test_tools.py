@@ -69,8 +69,8 @@ def test_surface(server) -> None:
 
     check("only the two hot tools load upfront",
           marked("anthropic/alwaysLoad") == {"search_memory", "store_memory"})
-    check("only delete_memory always asks the user",
-          marked("anthropic/requiresUserInteraction") == {"delete_memory"})
+    check("only deleting and applying a proposal always ask the user",
+          marked("anthropic/requiresUserInteraction") == {"delete_memory", "apply_proposal"})
 
 
 # --------------------------------------------------------------- result size

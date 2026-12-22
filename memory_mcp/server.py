@@ -55,6 +55,7 @@ from indexer.config import CONFIG_DIR as ROOT_CONFIG  # noqa: E402
 from indexer.config import load_config  # noqa: E402
 from indexer.discovery import duplicate_report  # noqa: E402
 
+from . import dream  # noqa: E402
 from .automemory import add_notes  # noqa: E402
 from .briefing import excerpt_lines  # noqa: E402
 from .memories import MemoryError, MemoryStore  # noqa: E402
@@ -1315,8 +1316,10 @@ def _briefing_text(project: str, budget: int) -> str:
         claims = localdb.list_claims(project)
     except Exception:
         claims = []
+    waiting = dream.status_line(project, searcher.client)
     return build_briefing(cfg, searcher.client, memory_store, project, max_chars=budget,
-                          review=review, facts=facts, claims=claims)
+                          review=review, facts=facts, claims=claims,
+                          notices=[waiting] if waiting else None)
 
 
 @app.prompt(name="kickoff", description="Load the project briefing and start work with full context")  # noqa: E501
@@ -1537,6 +1540,9 @@ def _start_sync(project: str) -> dict:
             _SYNC_JOBS[project] = job
             thread.start()
     return job
+
+
+dream.register(_tool, _guard, memory_store)
 
 
 def main() -> None:

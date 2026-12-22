@@ -16,6 +16,7 @@ Policy, enforced here rather than hoped for:
 
 from __future__ import annotations
 
+import functools
 import re
 import uuid
 from dataclasses import dataclass
@@ -102,8 +103,9 @@ def _missing_refs(root, payload: dict, tracked) -> list[str]:
         return []  # a memory RECORDING a deletion is accurate, not stale
     return [
         ref for ref in dict.fromkeys(_PATH_RE.findall(text))
-        if _inside(root, ref) and (root / ref.split("/")[0]).is_dir()
-        and not (root / ref).exists() and not _tracked_suffix(tracked, ref)
+        # Cheapest first: nearly every path a memory names still exists.
+        if not (root / ref).exists() and (root / ref.split("/")[0]).is_dir()
+        and _inside(root, ref) and not _tracked_suffix(tracked, ref)
         and not _said_gone(text, ref)
     ]
 
@@ -130,8 +132,11 @@ def _path_history(root, refs: list[str]) -> dict[str, tuple]:
     out: dict[str, tuple] = {}
     commits: dict[str, datetime] = {}
     current = None
-    for line in git("log", "--diff-filter=D", "--name-status", "--format=@@%H %cI",
-                    "--", *refs[:200]).splitlines():
+    # Every deletion, filtered here: with the paths as arguments git compares
+    # each one at each commit, which took 9 s instead of 1.4 on a large repo.
+    wanted = set(refs)
+    for line in git("-c", "core.quotepath=off", "log", "--no-renames", "--diff-filter=D",
+                    "--name-status", "--format=@@%H %cI").splitlines():
         if line.startswith("@@"):
             sha, _, when = line[2:].partition(" ")
             try:
@@ -140,11 +145,12 @@ def _path_history(root, refs: list[str]) -> dict[str, tuple]:
                 current = None
         elif current and line.startswith("D\t"):
             path = line[2:].strip()
-            if path in refs and path not in out:  # newest deletion wins
+            if path in wanted and path not in out:  # newest deletion wins
                 out[path] = (current[1], None)
                 commits[current[0]] = current[1]
-    for sha in list(commits)[:20]:
-        for line in git("show", "-M", "--name-status", "--format=", sha).splitlines():
+    if commits:
+        for line in git("show", "-M", "--name-status", "--format=",
+                        *list(commits)[:20]).splitlines():
             parts = line.split("\t")
             if len(parts) == 3 and parts[0].startswith("R") and parts[1] in out:
                 out[parts[1]] = (out[parts[1]][0], parts[2])
@@ -169,11 +175,19 @@ def _tracked_files(root) -> frozenset[str] | None:
     return frozenset(out.stdout.decode("utf-8", "replace").split("\0")) - {""}
 
 
+@functools.lru_cache(maxsize=4)
+def _by_name(tracked: frozenset[str]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for t in tracked:
+        out.setdefault(t.rpartition("/")[2], []).append(t)
+    return out
+
+
 def _tracked_suffix(tracked: frozenset[str] | None, ref: str) -> bool:
     if not tracked:
         return False
     tail = "/" + ref
-    return any(t.endswith(tail) for t in tracked)
+    return any(t.endswith(tail) for t in _by_name(tracked).get(ref.rpartition("/")[2], ()))
 
 
 def _same_series(a: str, b: str) -> bool:
@@ -259,6 +273,7 @@ class MemoryStore:
         recheck_after: str | None = None,
         error_signature: str | None = None,
         apply_defaults: bool = True,
+        auto_supersede: bool = True,
     ) -> StoredMemory:
         self._validate(project, memory_type, title, content)
         extra = self._validate_extra(project, memory_type, content, depends_on, evidence,
@@ -334,7 +349,7 @@ class MemoryStore:
             points=[models.PointStruct(id=point_id, vector=vectors, payload=payload)],
             wait=True,
         )
-        auto = ([] if memory_type == "session" else
+        auto = ([] if memory_type == "session" or not auto_supersede else
                 self._auto_supersede(project, point_id, title, content, skip=supersedes))
         self._invalidate()
         return StoredMemory(point_id, title, memory_type, project, "active", now, related,
@@ -659,16 +674,22 @@ class MemoryStore:
 
         import numpy as np
 
-        points, _ = self.client.scroll(
-            collection_name=COLLECTION,
-            scroll_filter=models.Filter(must=[
-                models.FieldCondition(key="project", match=models.MatchValue(value=project)),
-                models.FieldCondition(key="status", match=models.MatchValue(value="active")),
-            ]),
-            limit=2000,
-            with_payload=True,
-            with_vectors=["dense"],
-        )
+        points, offset = [], None
+        while True:
+            page, offset = self.client.scroll(
+                collection_name=COLLECTION,
+                scroll_filter=models.Filter(must=[
+                    models.FieldCondition(key="project", match=models.MatchValue(value=project)),
+                    models.FieldCondition(key="status", match=models.MatchValue(value="active")),
+                ]),
+                limit=1000,
+                offset=offset,
+                with_payload=True,
+                with_vectors=["dense"],
+            )
+            points += page
+            if offset is None:
+                break
         rows = [p for p in points if (p.payload or {}).get("memory_type") != "session"]
         if not rows:
             return []
@@ -724,8 +745,16 @@ class MemoryStore:
             norms[norms == 0] = 1.0
             unit = mat / norms
             sims = unit @ unit.T
+        # Only pairs with one of the two signals; n*n of them took seconds.
+        named_by: dict[str, list[int]] = {}
+        for j, named in enumerate(replaced_ids):
+            for ref in named:
+                named_by.setdefault(ref, []).append(j)
         for i in range(n):
-            for j in range(n):
+            likely = {j for ref in title_ids[i] for j in named_by.get(ref, ())}
+            if sims is not None:
+                likely.update(np.flatnonzero(sims[i] >= self.RESTATED_THRESHOLD).tolist())
+            for j in sorted(likely):
                 if i == j or created[j] <= created[i]:
                     continue  # only a NEWER memory can replace i
                 if verified[i] and verified[i] >= created[j]:
