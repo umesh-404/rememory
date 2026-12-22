@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["qdrant-client>=1.12", "pyyaml>=6.0"]
+# dependencies = ["qdrant-client>=1.16", "pyyaml>=6.0"]
 # ///
 """Create (or verify) the Qdrant collections defined in config/collections.yaml.
 
@@ -186,6 +186,9 @@ def ensure_collection(client: QdrantClient, name: str, spec: dict, defaults: dic
             optimizers_config=models.OptimizersConfigDiff(**defaults["optimizers_config"]),
             on_disk_payload=defaults["on_disk_payload"],
             quantization_config=_quantization(spec, defaults),
+            # Everything written here from now on carries BM25 weights. Same
+            # value as indexer/store.py BM25_METADATA (not importable here).
+            metadata={"lexical": "bm25"},
         )
         print(f"  [CREATED] '{name}'")
 

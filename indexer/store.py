@@ -33,8 +33,27 @@ from .lockfile import heartbeat
 NAMESPACE = uuid.UUID("6f1b3a52-9c4d-5e8f-a7b2-1d0c4e9f3a86")
 
 
+# Set on a collection whose every `lexical` vector holds BM25 weights rather
+# than the raw term counts stored before Dec 2026 (scripts/reweight_lexical.py).
+BM25_METADATA = {"lexical": "bm25"}
+
+
 def point_id(project: str, rel_path: str, chunk_index: int) -> str:
     return str(uuid.uuid5(NAMESPACE, f"{project}:{rel_path}:{chunk_index}"))
+
+
+def indexed_text(collection: str, p: dict[str, Any], cfg: Config) -> str:
+    """The text a stored point was embedded from, rebuilt from its payload.
+    Mirrors Pipeline.header_for for files and MemoryStore for memories."""
+    content = p.get("content") or ""
+    if collection == "memory":
+        error = f"ERROR: {p['error_signature']}\n\n" if p.get("error_signature") else ""
+        return f"{p.get('title') or ''}\n\n{error}{content}"
+    if not cfg.chunking.contextual_header:
+        return content
+    label = p.get("heading_path") or (
+        f"{p.get('symbol_type') or 'symbol'} {p['symbol_name']}" if p.get("symbol_name") else "")
+    return " :: ".join(filter(None, (p.get("source_path"), label))) + f"\n\n{content}"
 
 
 class Store:
