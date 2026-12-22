@@ -54,6 +54,7 @@ from indexer.config import CONFIG_DIR as ROOT_CONFIG  # noqa: E402
 from indexer.config import load_config  # noqa: E402
 from indexer.discovery import duplicate_report  # noqa: E402
 
+from . import dream  # noqa: E402
 from .memories import MemoryError, MemoryStore  # noqa: E402
 from .search import INTENT_POOL, Searcher, intent_types, prefer_types  # noqa: E402
 
@@ -1467,6 +1468,9 @@ def _start_sync(project: str) -> dict:
             _SYNC_JOBS[project] = job
             thread.start()
     return job
+
+
+dream.register(_tool, _guard, memory_store)
 
 
 def main() -> None:

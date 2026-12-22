@@ -258,6 +258,7 @@ class MemoryStore:
         recheck_after: str | None = None,
         error_signature: str | None = None,
         apply_defaults: bool = True,
+        auto_supersede: bool = True,
     ) -> StoredMemory:
         self._validate(project, memory_type, title, content)
         extra = self._validate_extra(project, memory_type, content, depends_on, evidence,
@@ -332,7 +333,7 @@ class MemoryStore:
             points=[models.PointStruct(id=point_id, vector=vectors, payload=payload)],
             wait=True,
         )
-        auto = ([] if memory_type == "session" else
+        auto = ([] if memory_type == "session" or not auto_supersede else
                 self._auto_supersede(project, point_id, title, content, skip=supersedes))
         self._invalidate()
         return StoredMemory(point_id, title, memory_type, project, "active", now, related,
