@@ -39,6 +39,7 @@ def _projects(cfg: Config, args) -> list:
         return list(cfg.projects.values())
     if not args.project:
         raise SystemExit("Specify --project NAME or --all")
+    args.project = cfg.resolve(args.project)
     if args.project not in cfg.projects:
         raise SystemExit(
             f"Unknown project '{args.project}'. Known: {', '.join(cfg.projects) or '(none)'}\n"
@@ -49,6 +50,7 @@ def _projects(cfg: Config, args) -> list:
 
 def _one_project(cfg: Config, name: str):
     """Friendly lookup for commands that take a single required --project."""
+    name = cfg.resolve(name)
     if name not in cfg.projects:
         raise SystemExit(
             f"Unknown project '{name}'. Known: {', '.join(cfg.projects) or '(none)'}\n"

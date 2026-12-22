@@ -70,7 +70,7 @@ async def main() -> int:
                 "save_session", "get_briefing", "memory_system_status",
                 "sync_index", "retire_memory", "confirm_memory", "review_memories",
                 "lookup_error", "repo_facts", "reserve_id", "tests_for", "get_symbol",
-                "claim_files", "release_files", "list_claims",
+                "claim_files", "release_files", "list_claims", "rename_project",
             }
             check(f"all {len(expected)} tools exposed", expected <= tools,
                   ", ".join(sorted(expected - tools)) or ", ".join(sorted(tools)))

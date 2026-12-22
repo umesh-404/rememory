@@ -103,11 +103,22 @@ def _reload_config() -> None:
     the client restarts the server -- the exact papercut register_project
     exists to remove.
     """
-    global cfg
+    global cfg, _REGISTRY_MTIME
     load_config.cache_clear()
+    _REGISTRY_MTIME = _registry_mtime()
     cfg = load_config()
     searcher.cfg = cfg
     memory_store.cfg = cfg
+
+
+def _registry_mtime() -> float:
+    try:
+        return (ROOT_CONFIG / "projects.yaml").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+_REGISTRY_MTIME = _registry_mtime()
 
 
 def _dump(data: Any) -> str:
@@ -162,6 +173,12 @@ def _guard(fn):
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        # Another session (or the app) may have added, renamed or moved a
+        # project since this server started. One stat per call.
+        if _registry_mtime() != _REGISTRY_MTIME:
+            _reload_config()
+        if isinstance(kwargs.get("project"), str):
+            kwargs["project"] = cfg.resolve(kwargs["project"])
         try:
             return fn(*args, **kwargs)
         except EmbeddingError as exc:
@@ -1012,9 +1029,12 @@ def find_project(path: str) -> str:
                 "next": f"Call get_briefing(project='{name}') to load its context "
                         f"-- this directory's knowledge base already exists.",
             })
+    gone = [f"{n} ({p.root})" for n, p in cfg.projects.items() if not p.root.exists()]
+    moved = (f"The folder of {', '.join(gone)} no longer exists; if this is that project, "
+             f"rename_project(project, new_root=...) keeps its memories. ") if gone else ""
     return (
         f"NOT REGISTERED: no knowledge base covers {target}. "
-        f"Registered projects: {', '.join(cfg.projects)}. "
+        f"Registered projects: {', '.join(cfg.projects)}. {moved}"
         f"Offer the user to create one with register_project."
     )
 
@@ -1046,61 +1066,13 @@ def register_project(
     re-indexes incrementally. Registration + first index happen immediately;
     afterwards the background sync keeps the project current automatically.
     """
-    import re as _re
+    from .projects import ProjectError, register
 
-    import yaml as _yaml
-
-    slug = name.strip().lower()
-    if not _re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", slug):
-        return ("REJECTED: name must be a short lowercase slug "
-                "(letters, digits, hyphens), e.g. 'my-app'.")
-    from pathlib import Path as _Path
-
-    root_path = _Path(root).expanduser()
-    if not root_path.is_absolute():
-        return f"REJECTED: root must be an absolute path, got {root!r}."
-    if not root_path.is_dir():
-        return (f"REJECTED: {root_path} is not an existing directory. "
-                f"Pass the project's real folder (usually the session's cwd).")
-    if not description.strip():
-        return "REJECTED: give a 1-2 sentence description (shown in briefings)."
-
-    # Duplicate-root guard: one directory, one knowledge base. Registering the
-    # same folder under a second name would split its memories and index
-    # across two projects and double every sync.
-    resolved = root_path.resolve()
-    for existing_name, proj in cfg.projects.items():
-        if existing_name != slug and proj.root.resolve() == resolved:
-            return (
-                f"REJECTED: this directory is already registered as "
-                f"{existing_name!r}. Use that project (get_briefing/"
-                f"search_code with project='{existing_name}') instead of "
-                f"registering it twice."
-            )
-
-    registry = ROOT_CONFIG / "projects.yaml"
-    data = _yaml.safe_load(registry.read_text(encoding="utf-8")) if registry.exists() else None
-    data = data or {}
-    projects = data.get("projects") or {}
-    existed = slug in projects
-    previous = projects.get(slug) or {}
-    projects[slug] = {
-        "root": str(root_path),
-        "description": description.strip(),
-        "extra_ignore_dirs": previous.get("extra_ignore_dirs", []),
-        "include_only": previous.get("include_only", []),
-    }
-    # Keep any hand-written `facts:` block -- re-registering must not wipe it.
-    if previous.get("facts"):
-        projects[slug]["facts"] = previous["facts"]
-    data["projects"] = projects
-    registry.write_text(
-        "# rememory project registry (yours; gitignored).\n"
-        "# Managed by the register_project tool -- hand-editing also works.\n"
-        + _yaml.safe_dump(data, sort_keys=False, allow_unicode=True),
-        encoding="utf-8",
-    )
-
+    existed = name.strip().lower() in cfg.projects
+    try:
+        slug = register(name, root, description)
+    except ProjectError as exc:
+        return f"REJECTED: {exc}"
     _reload_config()
 
     # First index right away, under the shared writer lock.
@@ -1131,14 +1103,14 @@ def register_project(
 
     after_sync(cfg, slug, stats.changed_paths, memory_store)
     try:
-        hooks_status = install_git_hooks(slug, root_path)
+        hooks_status = install_git_hooks(slug, cfg.projects[slug].root)
     except Exception as exc:  # never fail a registration over automation
         hooks_status = f"git hooks not installed: {exc}"
 
     return _dump({
         "registered": slug,
         "updated_existing": existed,
-        "root": str(root_path),
+        "root": str(cfg.projects[slug].root),
         "files_indexed": stats.files_indexed,
         "chunks": stats.chunks,
         "secrets_redacted": stats.secrets_redacted,
@@ -1148,6 +1120,33 @@ def register_project(
                 f"search_docs/store_memory/get_briefing. Background sync keeps "
                 f"it current from here.",
     })
+
+
+@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_guard
+def rename_project(project: str, new_name: str | None = None, new_root: str | None = None) -> str:
+    """Rename a project, point it at a folder that moved, or both, keeping its
+    memories, index, claims and reserved ids.
+
+    Use this when the user renames a product or repo, or moves its folder.
+    Never register the folder again under a new name instead: that would start
+    an empty knowledge base next to the old one.
+
+    new_name: short lowercase slug. The old name keeps working as an alias, so
+      notes and open sessions that still use it reach the same project.
+    new_root: ABSOLUTE path of the folder's new location (it must exist; this
+      does not move files).
+    """
+    from .projects import ProjectError
+    from .projects import rename_project as _rename
+
+    try:
+        out = _rename(project, new_name, new_root)
+    except ProjectError as exc:
+        return f"REJECTED: {exc}"
+    _reload_config()
+    _start_sync(out["project"])  # git may have moved files along with the folder
+    return _dump(out)
 
 
 # --------------------------------------------------------------------- session
@@ -1367,6 +1366,7 @@ def sync_index(project: str) -> str:
     if not proj.root.exists():
         return f"REJECTED: project root does not exist: {proj.root}"
 
+    earlier = _sync_job(project)
     job = _start_sync(project)
 
     # Wait briefly: the common case (a warm project with few changes) finishes
@@ -1385,9 +1385,20 @@ def sync_index(project: str) -> str:
                     "searches already work against whatever has been written "
                     "so far.",
         })
-    # Finished (just now, or earlier and uncollected) -- hand back the result.
     with _SYNC_LOCK:
-        return _dump(_sync_finish(project, job))
+        out = _sync_finish(project, job)
+    if job is earlier:
+        # Someone else's job (a search or a rename started it), which may have
+        # looked at the files before the caller's last edit. Its counts are
+        # worth reporting, but only a run started now can be called current.
+        job = _start_sync(project)
+        job["thread"].join(timeout=_SYNC_GRACE_SECONDS)
+        if job["thread"].is_alive():
+            return _dump({"project": project, "status": "running", "earlier_run": out,
+                          "note": "Picking up the latest edits in the background."})
+        with _SYNC_LOCK:
+            out = {**_sync_finish(project, job), "earlier_run": out}
+    return _dump(out)
 
 
 def _start_sync(project: str) -> dict:

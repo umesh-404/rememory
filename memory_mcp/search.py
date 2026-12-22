@@ -208,8 +208,7 @@ class Searcher:
 
         # Context expansion: merge each hit with its neighbouring chunks from
         # the same file, so the caller sees the surrounding code/prose without
-        # a second round-trip. Possible cheaply because point ids are
-        # deterministic (uuid5 of project:path:chunk_index).
+        # a second round-trip.
         if expand and collection in ("code", "docs"):
             for r in results:
                 self._expand(collection, r)
@@ -295,23 +294,25 @@ class Searcher:
         return [r for _, _, r in scored]
 
     def _expand(self, collection: str, result: SearchResult) -> None:
-        from indexer.store import point_id
-
         idx = result.extra.get("chunk_index")
         total = result.extra.get("chunk_total")
         if idx is None or total is None:
             return
-        neighbour_ids = [
-            point_id(result.project, result.source_path, i)
-            for i in (idx - 1, idx + 1)
-            if 0 <= i < total
-        ]
-        if not neighbour_ids:
+        wanted = [i for i in (idx - 1, idx + 1) if 0 <= i < total]
+        if not wanted:
             return
         try:
-            neighbours = self.client.retrieve(
-                collection_name=collection, ids=neighbour_ids, with_payload=True
-            )
+            # By field, not by derived id: ids are made from the project's name
+            # at index time, and a project can be renamed.
+            neighbours = self.client.scroll(
+                collection_name=collection,
+                scroll_filter=models.Filter(must=[
+                    models.FieldCondition(key=k, match=models.MatchValue(value=v))
+                    for k, v in (("project", result.project),
+                                 ("source_path", result.source_path))
+                ] + [models.FieldCondition(key="chunk_index", match=models.MatchAny(any=wanted))]),
+                limit=2, with_payload=True,
+            )[0]
         except Exception as exc:
             print(f"expand failed: {exc}", file=sys.stderr)
             return

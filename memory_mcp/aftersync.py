@@ -18,6 +18,18 @@ def after_sync(cfg, project_name: str, changed_paths: list[str],
     project = cfg.projects.get(project_name)
     if project is None:
         return out
+    if project.aliases:
+        try:
+            from qdrant_client import QdrantClient
+
+            from .projects import settle
+
+            client = (memory_store.client if memory_store is not None
+                      else QdrantClient(url=cfg.qdrant_url, timeout=600))
+            if moved := settle(project, client):
+                out["moved_from_former_name"] = moved
+        except Exception as exc:
+            print(f"after_sync: rename follow-up failed: {exc}", file=sys.stderr)
     if changed_paths:
         try:
             if memory_store is None:
