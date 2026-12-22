@@ -92,8 +92,12 @@ def alembic_heads(root: Path) -> dict[str, Any] | None:
     revs: dict[str, dict[str, Any]] = {}
     downs: set[str] = set()
     for path in sorted(versions.glob("*.py")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        # The ids stand above the first function; parsing the bodies of
+        # hundreds of migrations as well took seconds of every session start.
+        head = text.partition("\ndef ")[0]
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            tree = ast.parse(head if re.search(r"(?m)^down_revision\b", head) else text)
         except SyntaxError:
             continue
         rev = down = None
