@@ -36,6 +36,10 @@ jobs:
         run: uv run tests/test_unit.py
       - name: Feature tests (service-free)
         run: uv run tests/test_features.py
+      - name: MCP tool surface tests (service-free)
+        run: uv run tests/test_tools.py
+      - name: Plugin packaging tests (service-free)
+        run: uv run tests/test_plugin.py
       - name: Project rename/move tests (service-free)
         run: uv run tests/test_projects.py
       - name: Repo-fact detection tests (service-free)

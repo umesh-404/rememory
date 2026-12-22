@@ -231,7 +231,12 @@ def _guard(fn):
         # Another session (or the app) may have added, renamed or moved a
         # project since this server started. One stat per call.
         if _registry_mtime() != _REGISTRY_MTIME:
-            _reload_config()
+            try:
+                _reload_config()
+            except (Exception, SystemExit) as exc:
+                # A half-saved hand edit must not end the server; the last good
+                # configuration serves until the file changes again.
+                print(f"projects.yaml not reloaded: {exc}", file=sys.stderr)
         if isinstance(kwargs.get("project"), str):
             kwargs["project"] = cfg.resolve(kwargs["project"])
         try:
@@ -490,6 +495,14 @@ def _label_memories(results) -> None:
 
 
 # ---------------------------------------------------------------------- memory
+def _ignored_deps(m) -> dict[str, Any]:
+    if not m.ignored_depends_on:
+        return {}
+    return {"ignored_depends_on": m.ignored_depends_on,
+            "depends_on_note": f"Saved without these. If one is a typo, "
+                               f"update_memory({m.id[:8]!r}, depends_on=[the full correct list])."}
+
+
 @_tool(title="Store memory", meta={"anthropic/alwaysLoad": True},
        annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
@@ -520,8 +533,7 @@ def store_memory(
         evidence, expires after 30 days unless recheck_after says otherwise).
     content: 40-8000 chars, one topic. tags: 2-5, lowercase.
     depends_on: EXISTING repo-relative paths (optionally path::Symbol) this is
-      about; when one changes the memory is flagged suspect. One path that does
-      not exist rejects the whole call.
+      about; when one changes the memory is flagged suspect.
     evidence: tested | read-at-source | reported | inferred.
     recheck_after: ISO date, or days from now.
     supersedes: id of the memory this one REPLACES; it is retired in the same
@@ -555,6 +567,7 @@ def store_memory(
         return f"REJECTED: {exc}"
     out: dict[str, Any] = {"stored": m.id, "title": m.title, "type": m.memory_type,
                            "project": m.project}
+    out |= _ignored_deps(m)
     auto = m.auto_superseded or {}
     if auto.get("retired"):
         out["auto_superseded"] = auto["retired"]
@@ -621,7 +634,8 @@ def update_memory(
     if m.id == memory_store.resolve_id(memory_id):
         return _dump({"updated_in_place": m.id, "title": m.title,
                       "note": "Only the title/tags changed, so the id is unchanged."})
-    return _dump({"superseded": memory_id, "new_id": m.id, "title": m.title})
+    return _dump({"superseded": memory_id, "new_id": m.id, "title": m.title,
+                  **_ignored_deps(m)})
 
 
 @_tool(title="Get memory", annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
@@ -1165,7 +1179,8 @@ def register_project(
     })
 
 
-@_tool(annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
+@_tool(title="Rename or move project",
+       annotations=ToolAnnotations(destructiveHint=False, openWorldHint=False))
 @_guard
 def rename_project(project: str, new_name: str | None = None, new_root: str | None = None) -> str:
     """Rename a project, point it at a folder that moved, or both, keeping its

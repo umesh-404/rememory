@@ -221,15 +221,61 @@ def _server(config_dir: Path):
     return server
 
 
+def test_registry_reload(server, config_dir: Path) -> None:
+    registry = config_dir / "projects.yaml"
+    good = registry.read_text(encoding="utf-8")
+
+    def save(text: str, tick: int) -> None:
+        registry.write_text(text, encoding="utf-8")
+        os.utime(registry, (tick, tick))
+
+    save("projects: {half: [", 1_000)
+    check("a broken registry keeps the last good one",
+          "my-app" in server.find_project(path=str(ROOT)))
+    data = json.loads(good)
+    data["projects"]["renamed"] = {**data["projects"].pop("my-app"), "aliases": ["my-app"]}
+    save(json.dumps(data), 2_000)
+    check("a change by another process is picked up",
+          json.loads(server.find_project(path=str(ROOT)))["project"] == "renamed")
+    check("the former name still reaches the project",
+          "REJECTED" not in server.list_claims(project="my-app"))
+
+
+def test_bad_dependencies() -> None:
+    """One wrong path must not cost the agent the whole memory again."""
+    from types import SimpleNamespace
+
+    from memory_mcp.memories import MemoryStore
+
+    store = MemoryStore.__new__(MemoryStore)
+    store.cfg = SimpleNamespace(projects={"my-app": SimpleNamespace(root=ROOT)})
+
+    def deps(*refs: str) -> dict:
+        return store._validate_extra("my-app", "design", "x", list(refs), None, None, None, None)
+
+    got = deps("tests/test_tools.py", "tests/nope.py", "../../etc/passwd",
+               "tests/test_tools.py::no_such_symbol", "tests/test_tools.py::check")
+    check("good paths tracked", [d["ref"] for d in got["depends_on"]] == [
+        "tests/test_tools.py", "tests/test_tools.py", "tests/test_tools.py::check"], str(got))
+    check("each bad one reported", len(got["ignored_depends_on"]) == 3)
+    check("paths outside the project never recorded",
+          got["depends_paths"] == ["tests/test_tools.py"])
+    check("all bad: stored without dependencies", "depends_on" not in deps("nope.py"))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         server = _server(Path(tmp))
-    print("\ntool surface")
-    test_surface(server)
-    print("results")
-    test_results(server)
-    print("arguments")
-    test_arguments(server)
+        print("\ntool surface")
+        test_surface(server)
+        print("results")
+        test_results(server)
+        print("arguments")
+        test_arguments(server)
+        print("registry")
+        test_registry_reload(server, Path(tmp))
+    print("dependencies")
+    test_bad_dependencies()
     print("index lock")
     test_lock()
     print(f"\n{'FAILED: ' + ', '.join(failures) if failures else 'All checks passed.'}\n")

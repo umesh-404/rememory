@@ -209,6 +209,7 @@ class StoredMemory:
     # replace (similarity below the duplicate threshold, above RELATED_FLOOR).
     related: list[dict[str, Any]] | None = None
     auto_superseded: dict[str, list] | None = None
+    ignored_depends_on: list[str] | None = None  # each with the reason
 
 
 class MemoryStore:
@@ -263,6 +264,7 @@ class MemoryStore:
         extra = self._validate_extra(project, memory_type, content, depends_on, evidence,
                                      source_url, recheck_after, error_signature,
                                      apply_defaults=apply_defaults)
+        ignored = extra.pop("ignored_depends_on", None)
 
         now = datetime.now(UTC).isoformat()
         point_id = str(uuid.uuid4())  # random on purpose: memories are not
@@ -336,7 +338,7 @@ class MemoryStore:
                 self._auto_supersede(project, point_id, title, content, skip=supersedes))
         self._invalidate()
         return StoredMemory(point_id, title, memory_type, project, "active", now, related,
-                            auto)
+                            auto, ignored)
 
     # ----------------------------------------------------------------- update
     def update(self, memory_id: str, *, title: str | None, content: str | None,
@@ -971,26 +973,32 @@ class MemoryStore:
         if depends_on:
             root = self._root(project)
             deps = []
+            # A reference that cannot be tracked is reported, not fatal: refusing
+            # the call made the agent send the whole memory again over one path.
+            ignored = out["ignored_depends_on"] = []
             for ref in depends_on[:20]:
                 ref = ref.strip().replace("\\", "/").removeprefix("./")
                 path, _, symbol = ref.partition("::")
                 if root is not None:
                     if not _inside(root, path):
-                        raise MemoryError(f"depends_on: {path!r} is outside {project}'s root.")
+                        ignored.append(f"{path}: outside {project}'s root")
+                        continue
                     if not (root / path).exists():
-                        raise MemoryError(f"depends_on: {path!r} does not exist in {project} "
-                                          f"(use repo-relative paths, optionally path::Symbol).")
+                        ignored.append(f"{path}: does not exist in {project}")
+                        continue
                     path = _canonical(root, path)
                     ref = path + (f"::{symbol}" if symbol else "")
                 dep = {"ref": ref, "path": path, "symbol": symbol or None}
                 dep["hash"] = dependency_hash(root, dep)
                 if symbol and dep["hash"] is None:
-                    raise MemoryError(f"depends_on: symbol {symbol!r} not found in {path} "
-                                      f"(a dependency that cannot be located would never "
-                                      f"be flagged).")
+                    # The file is still worth watching.
+                    ignored.append(f"{ref}: no such symbol, tracking the whole file")
+                    dep = {"ref": path, "path": path, "symbol": None}
+                    dep["hash"] = dependency_hash(root, dep)
                 deps.append(dep)
-            out["depends_on"] = deps
-            out["depends_paths"] = sorted({d["path"] for d in deps})
+            if deps:
+                out["depends_on"] = deps
+                out["depends_paths"] = sorted({d["path"] for d in deps})
         return out
 
     def _auto_supersede(self, project: str, new_id: str, title: str, content: str,
