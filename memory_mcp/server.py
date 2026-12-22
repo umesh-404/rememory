@@ -799,36 +799,15 @@ def lookup_error(error: str, project: str | None = None, limit: int = 5) -> str:
     """
     if err := _bad_project(project):
         return err
-    import re as _re
+    from .recall import known_fixes
 
-    from qdrant_client import models as qm
-
-    def norm(t: str) -> str:
-        t = _re.sub(r"0x[0-9a-f]+|\b\d+\b", "#", t.lower())
-        return " ".join(_re.sub(r"[\\/][\w.\\/-]+", "/PATH", t).split())
-
-    needle = norm(error)[:400]
-    if len(needle) < 4:
+    if len(error.strip()) < 4:
         return "REJECTED: paste the distinctive part of the error (a message or code)."
-    must = [qm.FieldCondition(key="memory_type", match=qm.MatchValue(value="fix")),
-            qm.FieldCondition(key="status", match=qm.MatchValue(value="active"))]
-    if project:
-        must.append(qm.FieldCondition(key="project", match=qm.MatchValue(value=project)))
-    points, _ = memory_store.client.scroll(
-        collection_name="memory", scroll_filter=qm.Filter(must=must), limit=2000,
-        with_payload=True, with_vectors=False)
-    exact = []
-    for pt in points:
-        sig = norm((pt.payload or {}).get("error_signature") or "")
-        # sig-in-needle: the stored signature appears in the pasted output.
-        # needle-in-sig only for a needle long enough to be distinctive --
-        # "error" is a substring of almost every signature.
-        if sig and (sig in needle or (len(needle) >= 12 and needle in sig)):
-            pl = pt.payload or {}
-            exact.append({"id": str(pt.id), "match": "error signature",
-                          "project": pl.get("project"), "title": pl.get("title"),
-                          "error_signature": pl.get("error_signature"),
-                          "fix": pl.get("content")})
+    exact = [{"id": pt["id"], "match": "error signature", "project": pt["payload"].get("project"),
+              "title": pt["payload"].get("title"),
+              "error_signature": pt["payload"].get("error_signature"),
+              "fix": pt["payload"].get("content")}
+             for pt in known_fixes(cfg, error, project)]
     semantic = searcher.search("memory", error, project=project, limit=_clamp(limit, 1, 10),
                                filters={"memory_type": "fix", "status": "active"})
     seen = {e["id"] for e in exact}
