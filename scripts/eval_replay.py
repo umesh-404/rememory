@@ -836,8 +836,10 @@ def _run(args) -> None:
     cfg = load_config()
     searcher = Searcher(cfg)
     configs = dict(parse_config(c) for c in args.config or ("rerank", "no-rerank"))
-    cases = usable_targets([c for c in load_cases(DATA) if c["targets"]
-                            and c["project"] in {None, *cfg.projects}], searcher.client)
+    known = [c | {"project": c["project"] and cfg.resolve(c["project"])}
+             for c in load_cases(DATA) if c["targets"]]
+    cases = usable_targets([c for c in known if c["project"] in {None, *cfg.projects}],
+                           searcher.client)
     total = len(cases)
     if not args.all:
         cases = sample(cases, args.sample, args.seed)
@@ -892,7 +894,10 @@ def main() -> int:
     if args.command == "mine":
         from indexer.config import load_config
 
-        roots = {name: str(p.root) for name, p in load_config().projects.items()}
+        projects = load_config().projects
+        roots = {name: str(p.root) for name, p in projects.items()}
+        # Searches made before a rename used the old name.
+        roots |= {old: str(p.root) for p in projects.values() for old in p.aliases}
         started = time.perf_counter()
         done = mine(args.transcripts, DATA, roots, args.workers)
         cases = load_cases(DATA)

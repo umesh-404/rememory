@@ -208,6 +208,24 @@ See [SECURITY.md](SECURITY.md) for the full model.
 
 ---
 
+**Judge a change on your own searches.** Claude Code's transcripts already hold
+every rememory search, its results, and what the agent opened next.
+`scripts/eval_replay.py` turns them into a test set and replays it:
+
+```
+uv run scripts/eval_replay.py mine                 # build or update the test set (under a minute)
+uv run scripts/eval_replay.py run --save before    # score a fixed sample, with and without reranking
+#   ... change the model, the ranking or the config ...
+uv run scripts/eval_replay.py run --save after
+uv run scripts/eval_replay.py compare before after # wins, losses, and whether it could be noise
+uv run scripts/eval_replay.py cost                 # what each tool's results cost in context
+```
+
+`run --config "wide:candidates=30"` tries a setting without editing anything,
+and `--all` uses every labelled query. A default run takes one to four minutes,
+nearly all of it reranking. The test set stays in `data/eval/`, which
+is gitignored: it contains your real queries and file paths.
+
 ## Installation
 
 ### 1. Prerequisites (one-time, normal installers)
