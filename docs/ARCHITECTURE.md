@@ -171,6 +171,10 @@ Kiro). Claude Code and Codex also fire it after **context compaction** -- the
 moment an agent loses its working picture mid-session. Injected text is phrased
 as facts, never instructions, so prompt-injection defences do not trip.
 
+**Briefing order.** Prompt caching matches an exact prefix, so `build_briefing` prints no minutes or days and puts everything volatile in the last section. `LIVE_SHARE` (18% of the budget) is set aside even when that section is empty; otherwise a new claim would change how many decisions fit above it. `notices` takes one-line status strings for that section.
+
+**Not done: hiding briefing lines that CLAUDE.md or MEMORY.md already say.** Measured on five real projects: none of 821 memory titles or ids appears in the files Claude Code loads, and no line there covers more than 28% of the words of any decision, recipe or note the briefing shows. The two stores do not overlap, so the check would only add file reads to every session start.
+
 ## Memory staleness
 
 A stale memory is worse than none: it reads as authoritative. Four mechanisms,
@@ -209,6 +213,47 @@ none of which ever deletes anything:
   require a source URL and expire after 30 days (`recheck_after`); search
   labels them EXPIRED until re-confirmed.
 
+## Claude Code's own notes
+
+**`memory_mcp/automemory.py`: Claude Code's notes.**
+- *Where.* The slug is the path of the repository's main checkout with every non-alphanumeric character replaced by `-` (cut at 200 characters plus a hash). Worktrees and subdirectories share it. The main checkout is read from the `.git` files, without starting git, because this runs on each search. `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_PROJECT_DIR_NAME` and `autoMemoryDirectory` are honoured, the last from user settings only: a repository can ship that setting, Claude Code obeys it only in a trusted folder, and rememory cannot see that decision.
+- *Why in process, not in Qdrant.* A repository has tens of notes, a few dozen KB. Held in the server process and keyed by mtime they need no Qdrant query, no purge rule, no re-sync, no pseudo-project key, and no stored copy that could reach a backup, `review_memories` or the duplicate check. The price is that each server process embeds a project's notes once, on the first `search_memory` for that project.
+- *Search.* Top 3 candidates by rank fusion of cosine and shared tokens (the same model and tokenizer as everything else), then the reranker. At most 2 notes scoring 0.1 or more are inserted after the last memory that scores at least as high, so recency and recipes-first ordering stay as they were. If the memory results carry no rerank scores, only a note containing every query word is added, last. Any failure returns the memory results unchanged.
+- *`MEMORY.md`* is an index of the topic files' own descriptions, so only text in it that is not such an entry is searched.
+- *Staleness* uses `_missing_refs` and `_path_history` from `memories.py`, on the returned notes only.
+
+## Consolidation (`memory_mcp/dream.py`)
+
+rememory finds, the calling Claude judges, the user approves. There are no model calls in the server.
+
+**Finding** (`find_groups`) reads Qdrant and git only:
+
+| Kind | Evidence |
+|---|---|
+| `replaced` | a newer memory names an older one's id after "corrects", "supersedes", "amends"... Active voice only: "superseded by" is a note already corrected |
+| `duplicate`, `cluster` | Qdrant's distance matrix over the stored vectors, corrected for hub memories (closeness relative to each memory's usual closeness) plus shared rare words. Raw cosine ranked one vendor's weekly emails above every real duplicate |
+| `recheck` | the files or most of the code names in the memory no longer exist in the checked-out tree, or `recheck_after` passed. A file that merely changed is not enough; `review_memories` lists those |
+
+Kinds are interleaved so a small batch shows each of them. Groups stay small enough to merge into
+one memory (8,000 characters).
+
+**Remembering judgements.** A proposal stores, for every memory the judge had in view, a hash of its
+title and content. A pair is settled while both hashes still match; a re-check is settled per
+memory. Tag edits, confirmations and staleness flags do not change the hash.
+
+**Applying** goes through `MemoryStore`, so the supersede chain holds the old versions. Qdrant and
+SQLite cannot commit together: the row says `applying` before the first write and `applied` after
+the last, and every step checks whether it already happened, so running `apply_proposal` again after
+a crash finishes the job once. One such crash leaves an old version marked superseded with no
+successor (`store()` writes in that order); the resumed apply reactivates it and starts over.
+`store(auto_supersede=False)` keeps merged text that quotes "D-9 replaces D-4" from retiring a
+memory the user was not asked about.
+
+Fixes with different error texts cannot be merged: `lookup_error` matches one `error_signature` per
+memory. The table lives in `data/rememory-local.sqlite` beside claims and reservations.
+`tests/test_dream.py` runs without services, or against a throwaway Qdrant with
+`REMEMORY_DREAM_LAB=<url>`.
+
 ## Index freshness
 
 - Git hooks (`post-commit`, `post-merge`, `post-checkout`, `post-rewrite`) and
@@ -221,6 +266,20 @@ none of which ever deletes anything:
   answer goes back. Agents no longer need to remember `sync_index`.
 - Discovery keeps a stat cache (`data/statcache/`): unchanged files cost one
   `stat()`, not a read and a SHA-256 -- the same trade-off git's index makes.
+
+## Renaming projects
+
+- **A project's name is data.** It is a field on every chunk and memory, a
+  column in the SQLite tables, part of the file names in `data/statcache` and
+  `data/testmap`, and an argument in the git hooks. `memory_mcp/projects.py`
+  owns the registry and changes all of them. The registry is written first and
+  `settle()` moves the data; every sync settles again, so an interrupted rename
+  finishes itself and late writes under the old name are picked up. Former
+  names stay in `aliases` (`Config.resolve`), former folders in `former_roots`.
+- Point ids still contain the name a chunk was first indexed under, so nothing
+  may derive an id to find a point; look points up by payload.
+- `sync_index` never passes off a job someone else started as its own result:
+  that job may have read the files before the caller's last edit.
 
 ## Repo facts, test map, symbols, claims
 
@@ -241,6 +300,76 @@ none of which ever deletes anything:
 - `memory_mcp/localdb.py`: SQLite (WAL, `BEGIN IMMEDIATE`) for file claims and
   ID reservations -- atomic across the separate server processes that parallel
   agents run.
+
+## Agent hooks
+
+**Hook modes.** `scripts/agent_hook.py <mode>` runs in a fresh process per event, several of them on
+every prompt, edit or failed command. So a mode exits before importing anything slow: the project is
+found from `projects.yaml` alone, claims need only SQLite, and `memory_mcp/recall.py` speaks REST
+through `runtime.direct_urlopen`, because importing `qdrant_client` takes 2-3 s and httpx 0.4 s.
+
+| Mode | Event | Output |
+|---|---|---|
+| `prompt` | UserPromptSubmit | at most 3 memories |
+| `tool-failure` | PostToolUseFailure (Bash, PowerShell) | a fix whose signature is in the output |
+| `pre-edit` | PreToolUse (file edits) | refusal, or a note when the holder is unknown |
+| `claimed` | PostToolUse (`claim_files`) | none; records which session/subagent holds the claim |
+| `release` | SubagentStop, SessionEnd | none |
+| `subagent-start` | SubagentStart | mini briefing |
+| `pre-compact` | PreCompact | plain text: guidance for the summary |
+
+**Why recall needs the cross-encoder.** Replayed on real prompts, neither the cosine nor the lexical
+score separated "same subject" from "answers this". So the four best fused hits are reranked and only
+scores of 0.93 and up are shown; without the reranker loaded nothing is. The other half of the noise
+was prompts that steer the session ("run the tests and push"): they match notes about earlier pushes
+closely, so a prompt needs three words outside `NOT_SUBJECT` and must share one with the memory. The
+list is English; in other languages only the score filters.
+
+**Who holds a claim.** A claim carries the name the model chose; a hook sees `session_id` and
+`agent_id`. `claim_owners` in `data/rememory-local.sqlite` joins the two and records the checkout the
+holder works in. Rows that match no live claim (released, expired, taken over) are dropped with the
+next claim or release. A subagent editing under its parent's claim is told, not refused: claiming and
+then delegating is the usual pattern. `session_seen` holds what a session was already shown; it
+expires after 14 days and is cleared after a compaction, which removes that text from the context.
+
+**Session start is bounded.** The staleness review walks git history and every memory's files; with
+~2,000 memories it takes 7 s, more on a busy machine, and past the client's 30 s limit the whole
+briefing is discarded. So where a review takes over a second, the hook shows the last finished
+one (`data/review/<project>.json`, minus memories confirmed or retired since), while a detached `agent_hook.py review <project>` updates it for the next session.
+
+## The Claude Code plugin (`plugin/`, `.claude-plugin/marketplace.json`)
+
+A thin shell around an existing checkout. It carries no Python dependency and no copy of the server,
+because the server needs the checkout's `.venv`, `config/`, `data/` and Compose file.
+
+**Finding the checkout.** `plugin/scripts/rememory` (POSIX sh) and `rememory.cmd` resolve, in order:
+the `rememory_home` plugin option, then the folder above the plugin. The second case covers a
+marketplace added from a local path, which Claude Code loads in place (`${CLAUDE_PLUGIN_ROOT}` is
+`<checkout>/plugin`). A marketplace added from GitHub is copied to a cache, where only the option can
+point back.
+
+**One declaration, two platforms.** `.mcp.json` names `scripts/rememory`. Unix executes it; on
+Windows, Claude Code resolves the name through PATHEXT to `rememory.cmd`. No Python has to be on
+PATH, and `uv` is never in the launch path (see `memory_mcp/clients.py` for what that did). The
+launcher starts the server from the checkout folder, so a `json.py` in the user's project cannot
+shadow a module.
+
+**Hooks.** `hooks/hooks.json` *sources* the sh launcher (`set -- hook <mode>; . ".../rememory"`)
+because executing it would start one more shell per event on Windows. The launcher picks the base
+interpreter's `pythonw.exe` from `pyvenv.cfg`, as `memory_mcp/hooks.py` does, and runs
+`plugin/scripts/hook.py`, which runs `scripts/agent_hook.py <mode> --client claude` in-process.
+
+**No double firing.** `hook.py` yields, per mode, when `settings.json` already contains
+`agent_hook.py <mode> --client claude`; so a half-migrated machine gets each event once. At session
+start it also reports a `rememory` server in `.claude.json`: Claude Code only merges duplicate
+servers whose command is identical, which these are not.
+
+**Limits.** Claude Code gives `SessionEnd` hooks 1.5 s in total, and a plugin's own `timeout` cannot
+raise it. A `release` that is cut off leaves the claims to expire by their TTL. Tools are called
+`mcp__plugin_rememory_rememory__*` when the plugin provides the server, so permission rules written
+for `mcp__rememory__*` do not apply to them; the skills and the agent list both names.
+
+`plugin.json` carries the version from `pyproject.toml`; `tests/test_plugin.py` fails when they differ.
 
 ## Resource use
 
@@ -268,6 +397,31 @@ none of which ever deletes anything:
 - **Long-lived process discipline**: the MCP server reuses one Qdrant client
   and one pipeline across `sync_index` calls (no per-call connection pools),
   and the query-embedding cache is bounded.
+
+**Tool surface (Claude Code tool search).** At startup the client sees tool names and the server
+`instructions`; a description is found by matching the start of its text, and `instructions` plus the
+descriptions of upfront tools are cut at 4,096 characters. Hence: `instructions` lists every tool family,
+key words first, with nothing in it that varies between sessions; each description opens with the words an
+agent would search for. `_meta["anthropic/alwaysLoad"]` is on `search_memory` and `store_memory` only.
+Over 45 days of transcripts (789 sessions that used rememory) they appeared in 60% and 83% of sessions,
+against 15% for `get_briefing` (the hook usually injects it) and 2% for `search_code`. Together they cost
+about 1,200 tokens upfront.
+
+**Result size.** `server._pack` spends `BODY_BUDGET` (12,000 characters) on whole bodies in rank order. The
+top hit is always whole; a hit the reranker scores below 0.3 is always an excerpt. Measured on 21 real
+queries, mean characters per answer, before and after: memory 15,900 -> 12,700, code 25,600 -> 9,900, docs
+23,900 -> 11,200. The largest fell from 50,400 (past the 50,000 at which Claude Code writes a result to a
+file instead of showing it) to 16,900. `SearchResult.to_dict` decides which fields the model sees.
+
+**Why validation problems are still `REJECTED: ...` results, not `isError`.** In those transcripts agents
+called the same tool again within five calls after 97% of rejected `store_memory` calls, so an error flag has
+little left to improve, and the end-to-end test matches on the prefix.
+
+**Index lock.** The server syncs in a daemon thread, so a client closing mid-sync ends the process with
+`data/.index.lock` still there, even on a clean exit. The lock holds the owner's pid; a lock whose owner is
+gone is taken over at once, and the five-minute age rule remains for pids that cannot be judged. A killed
+sync corrupts nothing: a file caught between its delete and its write has no points, so the next sync sees
+it as new and indexes it.
 
 ## Ports
 

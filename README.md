@@ -42,8 +42,8 @@ re-makes a decision you already rejected months ago. rememory fixes that:
 
 ## What your assistant gets
 
-**25 tools + 1 prompt**, all annotated per the MCP spec (read-only tools
-declare `readOnlyHint`; the single destructive tool declares
+**31 tools + 1 prompt**, all annotated per the MCP spec (read-only tools
+declare `readOnlyHint`; tools that delete or replace a memory declare
 `destructiveHint`). Works with any MCP client — Claude Code / Desktop,
 Codex, Cursor, VS Code Copilot, Windsurf, Gemini CLI, Kiro, JetBrains, Zed.
 
@@ -58,18 +58,36 @@ Codex, Cursor, VS Code Copilot, Windsurf, Gemini CLI, Kiro, JetBrains, Zed.
 | `repo_facts` | Facts agents guess wrong, read live: migration heads (Alembic, Django, Prisma, Rails, Drizzle, Laravel, EF Core, Flyway, …), CI gates (GitHub/GitLab/CircleCI/Azure/Bitbucket, pre-commit, Makefile, package.json, just, Taskfile, tox/nox, poe/hatch/pdm), toolchain + exact test/lint/typecheck commands, ID sequences (ADRs, `D-123` logs), configured constants and cross-file checks |
 | `tests_for` | Which tests cover this file / these lines — from per-test coverage data when available, else a labelled import/name heuristic (plus `vitest related` / `jest --findRelatedTests` for JS) — run 80 tests instead of the suite |
 | `find_project` / `register_project` | Directory → knowledge base / create or repair one from a prompt |
+| `rename_project` | Rename a project, point it at a moved folder, or both; memories and index come along |
 | `sync_index` / `memory_system_status` | Manual re-index (rarely needed now) / inventory + last-indexed times |
 
 **Memory that knows when it is out of date**
 
 | Tool | What it does |
 |---|---|
-| `search_memory` | Past-session knowledge, cross-project, recency-aware. Every result carries `age_days`, its evidence class, and **SUSPECT** / **EXPIRED** labels when a file it depends on changed or its recheck date passed. "How do I…" queries put matching recipes first; error queries put matching fixes first |
+| `search_memory` | Past-session knowledge, cross-project, recency-aware, including Claude Code's own notes for the project. Every result carries `age_days`, its evidence class, and **SUSPECT** / **EXPIRED** labels when a file it depends on changed or its recheck date passed. "How do I…" queries put matching recipes first; error queries put matching fixes first |
 | `store_memory` | Save a decision / bug / fix / recipe / vendor fact. Optional `depends_on` (files or `file::Symbol`, content-hashed — a change flags the memory suspect on the next sync), `evidence` (tested / read-at-source / reported / inferred), `recheck_after`, `supersedes`. Writing "supersedes D-123" retires the memory titled D-123 automatically. Returns `related` memories on the same topic so stale ones get fixed in the same step |
 | `update_memory` / `retire_memory` / `confirm_memory` | Rewrite (old version kept) / mark no-longer-true without a rewrite / record "checked, still true". Ids can be the 8-character short form briefings show. Title/tag-only edits and `fix_paths` (repoint a renamed file) keep the id |
 | `review_memories` | Probably-stale memories with reasons: a newer memory that says it replaces this one (or restates it), a title still marked SUPERSEDED, changed or deleted dependencies, missing files it names, expired recheck dates. Sharing a topic alone is not a flag |
 | `lookup_error` | Paste an error → known fixes (`memory_type='fix'` with an `error_signature`; numbers/paths normalised) before investigating |
 | `get_memory` / `list_memories` / `delete_memory` / `save_session` | Full text by id / browse / remove one by id / where-we-left-off handoff |
+| `consolidation_candidates` / `propose_memory_change` / `list_proposals` / `apply_proposal` / `reject_proposal` | Clean up duplicates and outdated memories, one approved change at a time ([below](#cleaning-up-old-memories)) |
+
+**One search over both memories.** Claude Code keeps its own notes per repository (`~/.claude/projects/<project>/memory/`): your preferences, feedback, project background. `search_memory` now reads them too, so an agent has one place to look. A note shows up as `source: "Claude Code auto-memory note"` with its file, type and age, and with a `stale` label when it names a file that has since been deleted. rememory never writes to these notes and never copies them into its database or backups. Secrets are redacted before a note is returned. Asking for one `memory_type` searches rememory's own memories only.
+
+Notes written before a project folder moved are found as well, once the project lists its former root.
+
+**Search results are sized for the model.** `search_code`, `search_docs` and `search_memory` return the
+best hits in full and the weaker ones as an `excerpt`, about 12,000 characters of text in all. Whatever was
+cut is one call away: `get_symbol`, `get_memory`, or the file at the given lines. Pass `detail="concise"`
+to get excerpts only.
+
+**Tools load on demand.** Claude Code shows Claude only the tool names and a short introduction at startup
+and loads the rest when needed. `search_memory` and `store_memory`, the two used in most sessions, are always
+loaded. To defer those too, set `"alwaysLoad": false` on the rememory entry in your MCP configuration.
+
+**Deleting a memory always asks you**, in every permission mode, even if you allowed the tool. Unattended
+runs (`claude -p`, `dontAsk`) cannot delete; they can still `retire_memory`, which keeps the history.
 
 **Parallel agents**
 
@@ -96,8 +114,52 @@ Codex, Cursor, VS Code Copilot, Windsurf, Gemini CLI, Kiro, JetBrains, Zed.
 
 Bursts of events coalesce: twenty saves or a rebase cost one or two syncs.
 
+**Claude Code gets more than the briefing.** With the hooks installed (by `setup`, or by the
+rememory plugin; never both), rememory also helps without being called:
+
+* **Recall on each prompt.** Up to three stored memories that answer the message are added next to
+  it, each once per session. It stays silent for "yes, push it", for prompts that name no subject,
+  and whenever it is not sure, which is most of the time. It runs only while both Ollama models are
+  in memory, which is for about 10 minutes after any rememory search. Expect 1-2 s on prompts that
+  are looked up. `REMEMORY_PROMPT_RECALL=warm` in the environment lets a prompt load the models
+  (about 4 GB of GPU memory; never while another model is loaded), and `0` turns recall off.
+* **Known fixes.** When a shell command fails and a stored fix's `error_signature` is in the
+  output, the fix is shown with the error.
+* **File claims are enforced.** An edit to a file claimed by another session or subagent is refused,
+  naming the holder, the note and the minutes left. If the holder's session is unknown (a claim
+  from another client), the agent is only told. A linked git worktree is a separate copy and
+  never conflicts. Claims end with the subagent or session that took them.
+* **Subagents** start with the project name, the latest handoff's title and other agents' claims.
+* **Compaction** is told what the summary must keep: decisions, open tasks, claims, memory ids.
+
+Other clients keep the briefing and the re-index after edits. If you switch to the plugin, run
+`scripts/install_hooks.py` once: it removes the hooks it had added for Claude Code.
+
+### Cleaning up old memories
+
+After a few months a busy project holds hundreds of memories, and some of them repeat each other,
+were corrected by a later one, or describe code that has since been deleted. The consolidation pass
+works through those with you. Start it with `/rememory:dream` (Claude Code plugin), or ask for
+"a consolidation pass over this project's memories":
+
+1. Claude asks rememory for a small batch of candidates, checks them against the code, and queues
+   proposals: merge, update, retire, confirm, or keep as it is.
+2. `list_proposals` shows each one with the text before and after.
+3. You approve or reject them one by one. **No memory changes before that.** Claude Code shows a
+   permission prompt for every `apply_proposal`, even in auto mode or with permissions bypassed,
+   and the proposal's name says what it does (`12-retire-1a2b3c4d-old-queue-notes`). Other MCP
+   clients use their own approval rules, so do not set `apply_proposal` to always-allow there.
+
+Nothing is deleted: a merged or retired memory stays readable by its id. If a memory changes while
+a proposal waits, the proposal is dropped as stale. What you kept or rejected is not offered again
+until one of those memories is rewritten, so you can stop after any batch and go on another day.
+
+rememory never starts this by itself, because it spends your tokens. The briefing mentions waiting
+proposals and, at most one day a week, that many memories have piled up since the last pass.
+
 ### Cost-conscious by design
 
+* **A briefing that caches.** The session briefing is byte-identical while the project's state is the same, and everything that changes between sessions (next free ids, index lag, file claims, stale memories) is in one last section, "Right now". Sessions in the same project can share the cached part.
 * A sync stats files and hashes only those whose mtime/size changed (a git-index-style stat cache) — a no-change sync of a 5k-file repo takes ~0.4 s instead of ~1.9 s.
 * Code/docs vectors are int8-quantized in RAM with full-precision rescoring (measured: identical top hit on 100% of test queries, 99.5% top-10 overlap); the irreplaceable `memory` collection stays exact.
 * Search freshness checks compare mtimes first and hash only files that look changed.
@@ -249,6 +311,50 @@ Multiple clients can be connected at once — each spawns its own server
 process, all share the same local data, and writes are serialized by an
 index lock.
 
+#### Claude Code plugin
+
+The repo is also a Claude Code plugin marketplace. The plugin replaces the hand-registered MCP
+server and the Claude Code hooks, and adds commands. It does **not** replace setup: it runs the
+rememory folder on your machine, so clone and set up first, then add that folder:
+
+```bash
+claude plugin marketplace add C:\path\to\rememory     # or /path/to/rememory
+claude plugin install rememory@rememory
+claude mcp remove --scope user rememory               # only if you registered it by hand before
+```
+
+Restart your Claude Code sessions. Added from the folder, the plugin is used in place: it finds
+rememory by itself and is always the same version as the server, including after automatic updates.
+
+If you add it from GitHub instead (`claude plugin marketplace add umesh-404/rememory`), Claude Code
+keeps its own copy, so it has to be told where your rememory folder is:
+`/plugin configure rememory@rememory`. If the folder is missing or not set up, you get one sentence
+saying so when a session starts.
+
+| Command | Does |
+|---|---|
+| `/rememory:handoff` | Saves where this work stands for the next session |
+| `/rememory:recall <topic>` | What past sessions recorded about a topic, with sources |
+| `/rememory:review` | Checks the memories most likely to be stale and corrects them |
+| `/rememory:dream` | Proposes merges and corrections; nothing changes until you approve |
+
+It also brings a skill that explains when and how to use memory, and a `rememory:memory-curator`
+agent that checks memories against the code but cannot change them.
+
+**Moving from the older setup.** Hooks written by `scripts/install_hooks.py` stay in
+`~/.claude/settings.json`. Nothing fires twice: the plugin skips every hook the installer already
+registered. Re-run `uv run scripts/install_hooks.py` once with the plugin enabled to clean them out.
+A server registered with `claude mcp add` is different: both run, and every tool is listed twice.
+A message at session start tells you when that is the case.
+
+**Claude Desktop app users.** Code sessions inside the desktop app also receive the server from
+`claude_desktop_config.json`, which regular desktop chats still need, so rememory would be listed
+twice there. Switch the plugin's copy off in `/mcp` (a per-project setting); its hooks, commands and agent work with either
+server. On Windows the hooks need Git for Windows (its Git Bash), and other clients (Codex, Cursor,
+...) keep using `scripts/connect.py` and `scripts/install_hooks.py`.
+
+Uninstall: `claude plugin uninstall rememory@rememory`. Memories are not touched.
+
 ### 4. Register your projects — just ask your assistant
 
 The easiest way: open your project in your connected client and say
@@ -261,8 +367,9 @@ searchable seconds later, no restart needed. In every later session, the
 assistant resolves your working directory to the existing knowledge base
 automatically (`find_project`) — you register once, ever; a directory can
 never be registered twice under different names. The same one prompt is also the
-**repair path**: if a registration ever breaks (folder moved, registry
-mangled), asking again re-registers and re-indexes it. Your assistant will
+**repair path**: if a registration ever breaks, asking again re-registers and
+re-indexes it. (If you moved or renamed the project's folder, say that instead;
+see [below](#renaming-or-moving-a-project).) Your assistant will
 also *offer* to create a knowledge base when it notices the project you're
 working on isn't registered yet.
 
@@ -285,6 +392,22 @@ From then on the background sync keeps it current (changed files re-indexed
 by content hash, deleted files purged, renames handled) — and the assistant
 can also call `sync_index` itself, but rarely needs to: git and agent hooks
 re-index on every commit and edit, and searches re-sync stale files on their own.
+
+### Renaming or moving a project
+
+Tell your assistant ("this project is now called new-app and lives in
+D:\code\new-app"), press **Rename** or **Move** in the app, or run:
+
+    uv run python -m memory_mcp.projects rename my-app --name new-app --root D:\code\new-app
+
+Memories, the index, file claims, reserved ids and the git hooks follow in
+seconds (8 s for 100,000 chunks); nothing is re-embedded. The old name keeps working,
+so a CLAUDE.md or an older note that mentions it still reaches the project.
+rememory does not move your files: move the folder first.
+
+Sessions that are already open notice the change by themselves. The exception
+is a session started before rememory had this feature: restart it, because it
+searches under the old name and finds nothing there.
 
 ---
 
