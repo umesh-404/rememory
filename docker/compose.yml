@@ -2,10 +2,18 @@
 #
 # Design decisions (Phase 1):
 #
-# 1. Pinned tag `v1.18.3` instead of `latest`.
+# 1. Pinned tag (`v1.18.3`) instead of `latest`.
 #    Qdrant persists an on-disk storage format. `latest` would silently upgrade
 #    the engine under your data on any `docker compose pull`. Upgrades should be
-#    a deliberate, backed-up act. Bump this line on purpose, never by accident.
+#    a deliberate, backed-up act.
+#
+#    Do NOT bump the default below for installs that already have data. Updates
+#    reach every machine by themselves, the app's Start button and the server's
+#    self-heal both run `compose up -d`, and that would move a 1.18 storage
+#    directory several versions at once, with no snapshot (Qdrant supports one
+#    minor version at a time). A machine that has been upgraded says so in
+#    docker/.env, which compose reads by itself whoever runs it:
+#        REMEMORY_QDRANT_TAG=v1.20.4
 #
 # 2. Bind mount instead of a Docker named volume.
 #    On Windows, Docker Desktop named volumes live inside the WSL2 virtual disk
@@ -43,7 +51,7 @@
 
 services:
   qdrant:
-    image: qdrant/qdrant:v1.18.3
+    image: qdrant/qdrant:${REMEMORY_QDRANT_TAG:-v1.18.3}
     container_name: rememory-qdrant
     restart: unless-stopped
     ports:

@@ -2,6 +2,8 @@
 config/projects.yaml
 # Machine-specific: chosen ports, and the generated MCP snippet
 config/runtime.json
+# The Qdrant version this machine was upgraded to (see docker/compose.yml)
+docker/.env
 
 # Live data: vectors, backups, logs. Never ship a user's memories.
 data/

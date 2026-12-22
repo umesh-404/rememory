@@ -11,7 +11,9 @@ the opposite profile. Code search needs both at once.
 Qdrant fuses the two result lists server-side with RRF (Reciprocal Rank
 Fusion). RRF scores each point by its RANK in each list, not its raw score --
 which matters because cosine similarities and BM25-ish scores live on
-incomparable scales; rank is the only thing they share.
+incomparable scales; rank is the only thing they share. The two lists are
+weighted by the shape of the query (is_identifier_query): exact names lean lexical,
+everything else leans dense.
 
 The sparse query vector is built with the same tokenizer used at index time
 (indexer/sparse.py) -- same CRC32 hashing, same identifier splitting. Any
@@ -31,6 +33,7 @@ from qdrant_client import QdrantClient, models
 from indexer.config import Config
 from indexer.embedder import Embedder
 from indexer.sparse import build_sparse_vector
+from indexer.store import BM25_METADATA
 
 # How many candidates each branch contributes before fusion. Fetching more than
 # we return lets a hit that is mediocre in one branch but strong in the other
@@ -45,6 +48,15 @@ PREFETCH_MULTIPLIER = 4
 QUANT_PARAMS = models.SearchParams(
     quantization=models.QuantizationSearchParams(rescore=True, oversampling=2.0)
 )
+
+# What only code contains: a path, a::b, a.b, snake_case, camelCase, call().
+_CODE_TOKEN = re.compile(r"\w[/\\]\w|::|\w\.\w|[A-Za-z0-9]_[A-Za-z0-9]|[a-z0-9][A-Z]|\w\(\)")
+
+
+def is_identifier_query(query: str) -> bool:
+    """A symbol, dotted name or path, alone or in a few words ("where is
+    parseInvoice defined"). A long question that mentions one is a question."""
+    return len(query.split()) <= 4 and bool(_CODE_TOKEN.search(query))
 
 
 @dataclass
@@ -97,6 +109,18 @@ class Searcher:
         from .rerank import Reranker
 
         self.reranker = Reranker(config)
+        self._bm25: set[str] = set()
+
+    def _has_bm25(self, collection: str) -> bool:
+        """Only a yes is remembered: this process may outlive the conversion."""
+        if collection not in self._bm25:
+            try:
+                meta = self.client.get_collection(collection).config.metadata or {}
+            except Exception:  # noqa: BLE001 -- the default weights work everywhere
+                return False
+            if BM25_METADATA.items() <= meta.items():
+                self._bm25.add(collection)
+        return collection in self._bm25
 
     def search(
         self,
@@ -152,6 +176,16 @@ class Searcher:
                 )
             )
 
+        # Who leads the fusion, measured on generated queries over three projects.
+        # Questions put in other words than the code's need the dense side.
+        # Names and paths need the lexical one, and are better off without the
+        # reranker, which never sees the path -- but only where every vector
+        # holds BM25 weights: raw term counts rank names worse than dense does.
+        names = (collection == "code" and is_identifier_query(query)
+                 and self._has_bm25(collection))
+        rerank = rerank and not names
+        weights = [1.0, 1.0] if collection == "memory" else [1.0, 2.0] if names else [2.0, 1.0]
+
         # Fetch enough fused candidates to feed the reranker, not just `limit`:
         # the whole point of two-stage retrieval is that stage 1 over-fetches
         # for recall and stage 2 restores precision.
@@ -161,7 +195,7 @@ class Searcher:
             points = self.client.query_points(
                 collection_name=collection,
                 prefetch=prefetch,
-                query=models.FusionQuery(fusion=models.Fusion.RRF),
+                query=models.RrfQuery(rrf=models.Rrf(weights=weights[:len(prefetch)])),
                 limit=fetch,
                 with_payload=True,
             ).points
