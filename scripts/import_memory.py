@@ -103,7 +103,7 @@ def main() -> int:
             # which is what makes this file survive embedding-model changes.
             embed_text = f"{payload.get('title', '')}\n\n{payload.get('content', '')}"
             vector = embedder.embed_documents([embed_text])[0]
-            indices, values = build_sparse_vector(embed_text, cfg.sparse)
+            indices, values = build_sparse_vector(embed_text, cfg.sparse, bm25=False)
 
             vectors: dict = {"dense": vector}
             if indices:

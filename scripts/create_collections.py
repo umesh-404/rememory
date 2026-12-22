@@ -186,9 +186,10 @@ def ensure_collection(client: QdrantClient, name: str, spec: dict, defaults: dic
             optimizers_config=models.OptimizersConfigDiff(**defaults["optimizers_config"]),
             on_disk_payload=defaults["on_disk_payload"],
             quantization_config=_quantization(spec, defaults),
-            # Everything written here from now on carries BM25 weights. Same
-            # value as indexer/store.py BM25_METADATA (not importable here).
-            metadata={"lexical": "bm25"},
+            # Everything written here from now on carries BM25 weights (memories
+            # keep plain counts, see indexer/sparse.py). Same value as
+            # indexer/store.py BM25_METADATA (not importable here).
+            metadata=None if name == "memory" else {"lexical": "bm25"},
         )
         print(f"  [CREATED] '{name}'")
 

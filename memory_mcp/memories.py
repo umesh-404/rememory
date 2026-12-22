@@ -307,7 +307,7 @@ class MemoryStore:
 
         related = [] if supersedes else self._find_related(vector, project)
 
-        indices, values = build_sparse_vector(embed_text, self.cfg.sparse)
+        indices, values = build_sparse_vector(embed_text, self.cfg.sparse, bm25=False)
 
         vectors: dict[str, Any] = {"dense": vector}
         if indices:
@@ -424,7 +424,7 @@ class MemoryStore:
             embed_text = (f"{payload['title']}\n\nERROR: {payload['error_signature']}"
                           f"\n\n{payload.get('content') or ''}")
         vectors: dict[str, Any] = {"dense": self.embedder.embed_documents([embed_text])[0]}
-        indices, values = build_sparse_vector(embed_text, self.cfg.sparse)
+        indices, values = build_sparse_vector(embed_text, self.cfg.sparse, bm25=False)
         if indices:
             vectors["lexical"] = models.SparseVector(indices=indices, values=values)
         self.client.upsert(

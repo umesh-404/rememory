@@ -1,7 +1,7 @@
 """Rebuild the lexical (BM25) vectors of everything already indexed, in place.
 
-    uv run scripts/reweight_lexical.py            # code, docs and memory
-    uv run scripts/reweight_lexical.py memory     # just one
+    uv run scripts/reweight_lexical.py            # code and docs
+    uv run scripts/reweight_lexical.py memory     # memories back to plain counts
 
 Why this is needed
 ------------------
@@ -43,7 +43,8 @@ def reweight(client: QdrantClient, cfg, collection: str) -> int:
         updates = []
         for p in points:
             indices, values = build_sparse_vector(
-                indexed_text(collection, p.payload or {}, cfg), cfg.sparse)
+                indexed_text(collection, p.payload or {}, cfg), cfg.sparse,
+                bm25=collection != "memory")
             old = (p.vector or {}).get("lexical")
             # Qdrant hands indices back sorted and values as float32.
             have = dict(zip(old.indices, old.values, strict=True)) if old else {}
@@ -63,7 +64,8 @@ def reweight(client: QdrantClient, cfg, collection: str) -> int:
         if offset is None:
             break
     print()
-    client.update_collection(collection, metadata=BM25_METADATA)
+    if collection != "memory":
+        client.update_collection(collection, metadata=BM25_METADATA)
     return changed
 
 
@@ -71,11 +73,11 @@ def main() -> int:
     names = ("code", "docs", "memory")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("collections", nargs="*", metavar="COLLECTION",
-                        help="code, docs or memory (default: all three)")
+                        help="code or docs (default: both); memory puts plain counts back")
     parser.add_argument("--if-needed", action="store_true",
                         help="skip collections already marked as converted")
     args = parser.parse_args()
-    chosen = args.collections or names
+    chosen = args.collections or ("code", "docs")
     if unknown := set(chosen) - set(names):
         parser.error(f"unknown collection: {', '.join(sorted(unknown))}")
     cfg = load_config()

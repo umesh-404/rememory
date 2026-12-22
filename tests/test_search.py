@@ -55,6 +55,8 @@ def test_bm25_weights() -> None:
     check("the defining line outranks a mention",
           weight("a.py :: function invoice\n\nbody", "invoice")
           > weight("a.py :: function other\n\ninvoice", "invoice"))
+    counts = build_sparse_vector("invoice\n\ninvoice invoice", cfg, bm25=False)[1]
+    check("memories keep plain counts", counts == [3.0], str(counts))
     check("empty text has no vector", build_sparse_vector("???", cfg) == ([], []))
 
 

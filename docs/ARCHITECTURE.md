@@ -14,7 +14,7 @@ Written so a contributor can predict what a change will break.
 | **uv** | One-command reproducible env; pins Python 3.12 (`.python-version`) independent of the system Python. |
 | **tree-sitter** (`tree-sitter-language-pack`) | Real parse trees from prebuilt wheels, error-tolerant (half-written code still parses). Fixed windows sever functions; regex breaks on decorators/generics; Python `ast` is Python-only; LangChain splitters wrap tree-sitter anyway. |
 | **pathspec** | `.gitignore` semantics are subtle (negation, anchoring, `**`); this is the reference implementation. |
-| **No BM25 library** | Sparse vectors are a page of stdlib: CRC32-hashed tokens (deterministic across processes; Python's `hash()` is salted and would never match), weighted with BM25's term saturation and length normalisation (k1 1.2, b 0.75). Qdrant applies IDF server-side. |
+| **No BM25 library** | Sparse vectors are a page of stdlib: CRC32-hashed tokens (deterministic across processes; Python's `hash()` is salted and would never match), weighted with BM25's term saturation and length normalisation (k1 1.2, b 0.75). Qdrant applies IDF server-side. Memories keep plain counts (see Lexical weights). |
 
 ## Collections: partitioned by durability, not by project
 
@@ -215,6 +215,18 @@ With reranking where it applies (396 of those queries):
 
 Docstring lines occur word for word in their target, which flatters every lexical method; the commit and
 paraphrased columns do not have that problem.
+
+Those queries were also used to choose the weights, so they flatter the result. The independent check is
+the replay of 375 real searches (above), with reranking. Change against the version before, with 95% interval:
+
+| | queries | MRR | R@5 |
+|---|---|---|---|
+| definition lookups, code and docs converted | 103 | -0.026 [-0.065, +0.010] | +0.010 [-0.037, +0.050] |
+| memories, unconverted | 254 | -0.002 [-0.008, +0.011] | -0.004 [-0.018, +0.023] |
+| memories, converted to BM25 | 254 | **-0.036 [-0.064, -0.019]** | **-0.050 [-0.073, -0.015]** |
+
+So on real lookups BM25 is not shown to be better or worse, and answers in 0.33 s instead of 1.6 s because the
+reranker is skipped; for memories it is worse, and they keep plain counts.
 
 Tried and not adopted:
 - *Qdrant 1.20's BM25 text index with the `code` tokenizer.* It indexes the stored text, which has no path or

@@ -200,7 +200,7 @@ reranking** → per-file diversity. On the built-in golden-set eval, reranking
 lifts Recall@1 from 50% to 92% and Recall@3 to 100% — and
 `uv run tests/eval_retrieval.py` measures it on *your* machine, not ours.
 
-The lexical half is real BM25: repeated words saturate, long chunks are normalised, and the line that
+For code and docs, the lexical half is real BM25: repeated words saturate, long chunks are normalised, and the line that
 names a chunk (its path and symbol) counts three times. A name or path (`parseInvoice`,
 `billing/invoice.ts`) is answered from it directly, without the reranker, in about 0.1 s; questions
 lean on meaning and are reranked.
@@ -460,8 +460,8 @@ safe:
 
 ---
 
-**Coming from a version before Dec 2026?** The word index of everything already
-stored needs one conversion, without re-embedding. The daily backup job does it
+**Coming from a version before Dec 2026?** The word index of the code and docs already
+indexed needs one conversion, without re-embedding. Memories are not touched. The daily backup job does it
 by itself after its next backup; `uv run scripts/reweight_lexical.py` does it now (a few
 minutes per 100,000 chunks, safe to interrupt). Search works before it too; what
 improves is finding names and paths.
