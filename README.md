@@ -200,6 +200,11 @@ reranking** → per-file diversity. On the built-in golden-set eval, reranking
 lifts Recall@1 from 50% to 92% and Recall@3 to 100% — and
 `uv run tests/eval_retrieval.py` measures it on *your* machine, not ours.
 
+The lexical half is real BM25: repeated words saturate, long chunks are normalised, and the line that
+names a chunk (its path and symbol) counts three times. A name or path (`parseInvoice`,
+`billing/invoice.ts`) is answered from it directly, without the reranker, in about 0.1 s; questions
+lean on meaning and are reranked.
+
 Secrets are **redacted at ingestion**: known token formats (AWS, GitHub,
 OpenAI, Slack, …), private-key blocks and secret-named assignments are
 replaced with `[REDACTED]` before anything is embedded or stored, and
@@ -455,6 +460,12 @@ safe:
 
 ---
 
+**Coming from a version before Dec 2026?** The word index of everything already
+stored needs one conversion, without re-embedding. The daily backup job does it
+by itself after its next backup; `uv run scripts/reweight_lexical.py` does it now (a few
+minutes per 100,000 chunks, safe to interrupt). Search works before it too; what
+improves is finding names and paths.
+
 ## Use-case scenarios
 
 ### Scenario 1 — continuing yesterday's work in a fresh session
@@ -547,6 +558,7 @@ recognise what happened and know that re-running setup is usually the answer.
 | Dashboard shows Database "Offline" / Docker flickering while everything looks fine in Docker Desktop | A proxy (corporate, VPN) was swallowing loopback requests, or a probe timed out on a cold WSL2 port-forward | Fixed in the app — it bypasses proxies for 127.0.0.1 and rides out single blips. If you still see it, run **Diagnose**: it names the exact cause, including proxy settings |
 | A dark window titled `rememory` or `Select rememory` with nothing in it | Not the dashboard — an old console window from a pre-`ee8eb25` shortcut. Clicking inside it froze the app (Windows QuickEdit) | `git pull`, then re-run setup once so the Start-menu shortcut is recreated to launch via `pythonw.exe` (pulling code alone does not update the shortcut) |
 | Nothing works after clearing Docker volumes/images (or `docker system prune`) | The container and image were deleted. Your data was not — it is a bind mount in `data/`, not a Docker volume | Just open the rememory app (or start any client session): it recreates the container, re-pulls the image and rebuilds missing collections by itself. If Qdrant then crash-loops with `Failed to load local shard`, the derived index was torn mid-write — run `uv run --no-project scripts/recover_storage.py --yes`, then `uv run -m indexer.cli sync`. Your `memory` collection is never touched |
+| Which Qdrant version runs here? | `docker/.env` (`REMEMORY_QDRANT_TAG=...`), or the default in `docker/compose.yml` when that file does not exist. Never lower or skip minor versions on existing data. |
 | Crash popups from `WavesSvc64.exe` or other `*.exe` you don't recognise | A third-party service on your machine (Waves MaxxAudio ships with Dell/HP audio drivers) — unrelated to rememory or Docker | Update the audio driver, or disable the Waves service in `services.msc`. Nothing in rememory needs changing |
 
 **If anything ever breaks** — weeks later, after an OS update, whatever —

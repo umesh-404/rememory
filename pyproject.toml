@@ -9,7 +9,7 @@ license = { file = "LICENSE" }
 # small: each one is a thing that can break, and this system is meant to still
 # work in three years.
 dependencies = [
-    "qdrant-client>=1.12",          # official Qdrant SDK (REST + gRPC)
+    "qdrant-client>=1.16",          # official Qdrant SDK (REST + gRPC)
     "httpx>=0.27",                  # HTTP client for Ollama; sync + async, one API
     "pyyaml>=6.0",                  # reads config/*.yaml
     "pathspec>=0.12",               # the .gitignore matching algorithm, exactly

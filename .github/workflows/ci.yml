@@ -46,6 +46,8 @@ jobs:
         run: uv run tests/test_hooks.py
       - name: Search replay tests (service-free)
         run: uv run tests/test_eval_replay.py
+      - name: Search ranking tests (service-free)
+        run: uv run tests/test_search.py
       - name: Plugin packaging tests (service-free)
         run: uv run tests/test_plugin.py
       - name: Project rename/move tests (service-free)

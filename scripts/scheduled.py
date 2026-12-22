@@ -288,7 +288,10 @@ def main() -> int:
     if job == "sync":
         return run_job("sync", ["-m", "indexer.cli", "sync"], keep="chunks")
     if job == "backup":
-        return run_job("backup", ["scripts/export_memory.py"], keep="exported")
+        rc = run_job("backup", ["scripts/export_memory.py"], keep="exported")
+        if rc == 0:  # one-time conversion of data indexed before Dec 2026
+            run_job("reweight", ["scripts/reweight_lexical.py", "--if-needed"], keep="lexical")
+        return rc
     sys.stderr.write("usage: scheduled.py sync [project]|backup\n")
     return 2
 

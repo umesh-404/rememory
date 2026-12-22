@@ -14,7 +14,8 @@ payload, so dense vectors and the notes themselves are never touched.
 
 When a collection is done it is marked `lexical: bm25` in its metadata, and
 search starts trusting the lexical side more for identifier queries
-(memory_mcp/search.py). Safe to interrupt and to re-run: points that already
+(memory_mcp/search.py). The daily backup job runs this by itself, once, right
+after it has exported the memories. Safe to interrupt and to re-run: points that already
 hold the right weights are skipped.
 """
 
@@ -71,11 +72,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("collections", nargs="*", metavar="COLLECTION",
                         help="code, docs or memory (default: all three)")
-    chosen = parser.parse_args().collections or names
+    parser.add_argument("--if-needed", action="store_true",
+                        help="skip collections already marked as converted")
+    args = parser.parse_args()
+    chosen = args.collections or names
     if unknown := set(chosen) - set(names):
         parser.error(f"unknown collection: {', '.join(sorted(unknown))}")
     cfg = load_config()
     client = QdrantClient(url=cfg.qdrant_url, timeout=120)
+    if args.if_needed:
+        chosen = [n for n in chosen if not BM25_METADATA.items() <= (
+            client.get_collection(n).config.metadata or {}).items()]
+        if not chosen:
+            print("lexical vectors: nothing to convert")
+            return 0
     with index_lock() as acquired:
         if not acquired:
             print("An index or sync is running; try again when it is done.", file=sys.stderr)
