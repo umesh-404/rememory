@@ -54,6 +54,7 @@ from indexer.config import CONFIG_DIR as ROOT_CONFIG  # noqa: E402
 from indexer.config import load_config  # noqa: E402
 from indexer.discovery import duplicate_report  # noqa: E402
 
+from .automemory import add_notes  # noqa: E402
 from .memories import MemoryError, MemoryStore  # noqa: E402
 from .search import INTENT_POOL, Searcher, intent_types, prefer_types  # noqa: E402
 
@@ -381,7 +382,7 @@ def search_memory(
         results = searcher.search("memory", query, project=project,
                                   limit=limit, filters=filters)
     _label_memories(results)
-    return _results(results)
+    return _results(add_notes(searcher, results, query, project, limit, memory_type))
 
 
 def _label_memories(results) -> None:
